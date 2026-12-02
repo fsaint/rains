@@ -721,8 +721,8 @@ describe('the plugin downloads', () => {
     await screen.findByText('Desktop plugins');
 
     const link = screen.getAllByRole('link', { name: /download/i })[0];
-    expect(link).toHaveAttribute('href', '/downloads/helm-claude-0.4.6.plugin');
-    expect(link).toHaveAttribute('download', 'helm-claude-0.4.6.plugin');
+    expect(link).toHaveAttribute('href', '/downloads/helm-claude-0.4.7.plugin');
+    expect(link).toHaveAttribute('download', 'helm-claude-0.4.7.plugin');
   });
 
   it('names the client and the version it is shipping', async () => {
@@ -730,7 +730,7 @@ describe('the plugin downloads', () => {
 
     expect(await screen.findByText('ChatGPT')).toBeInTheDocument();
     expect(screen.getByText('Claude')).toBeInTheDocument();
-    expect(screen.getByText('v0.4.6')).toBeInTheDocument();
+    expect(screen.getByText('v0.4.7')).toBeInTheDocument();
     expect(screen.getByText('v0.4.0')).toBeInTheDocument();
     expect(screen.getByText('63 KB')).toBeInTheDocument();
     expect(screen.getAllByText('How to install')).toHaveLength(2);
