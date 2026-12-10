@@ -6,11 +6,11 @@
     {
       "name": "helm",
       "description": "Locks each project to one Helm agent, with its live skills, threads, memory and skill authoring.",
-      "version": "0.4.8",
+      "version": "0.5.0",
       "source": {
         "source": "archive",
-        "url": "https://app.helm.mom/downloads/helm-claude-0.4.8.plugin",
-        "sha256": "f1343cb60ee5c0ec3786047ee47b9507abe93aab46e7423cb381e8d975694946"
+        "url": "https://app.helm.mom/downloads/helm-claude-0.5.0.plugin",
+        "sha256": "20441b3d8d1592c2bd73cf6748daa7f54039867cfbc97b18117d111b6db76522"
       }
     }
   ]

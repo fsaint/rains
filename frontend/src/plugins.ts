@@ -34,9 +34,9 @@ export const PLUGIN_DOWNLOADS: PluginDownload[] = [
   {
     id: 'claude',
     client: 'Claude',
-    version: '0.4.8',
-    file: 'helm-claude-0.4.8.plugin',
-    bytes: 66397,
+    version: '0.5.0',
+    file: 'helm-claude-0.5.0.plugin',
+    bytes: 70786,
     summary:
       'Locks each Claude project to one agent, with its live skills, threads, memory and skill authoring.',
     install: [
