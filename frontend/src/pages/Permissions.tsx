@@ -1545,7 +1545,7 @@ function InstanceConfigModal({ instanceId, authRequired, onClose, onUpdate }: In
 
             {/* Drive: Path-Based Permissions */}
             {config.serviceType === 'drive' && currentLevel !== 'none' && (
-              <DrivePathEditor agentId={config.agentId} />
+              <DrivePathEditor agentId={config.agentId} credentialId={config.credentialId} />
             )}
 
             {/* Memory: which scopes this agent may reach */}
@@ -1829,6 +1829,8 @@ function HermeneutixProjectEditor({ instance }: {
 
 interface DrivePathEditorProps {
   agentId: string;
+  /** The Google account of the Drive instance being edited; the folder browser lists this one. */
+  credentialId?: string | null;
 }
 
 /**
@@ -1963,9 +1965,15 @@ function MemoryScopeEditor({ agentId }: { agentId: string }) {
  * list reads "My Drive/Clients/Acme" rather than a bare id.
  */
 function DriveFolderBrowser({
-  agentId, onChoose, onClose,
+  agentId, credentialId, onChoose, onClose,
 }: {
   agentId: string;
+  /**
+   * Which Google account to list. Without it the backend falls back to the
+   * agent's default Drive instance, which is the wrong account for any other
+   * instance on an agent that has two.
+   */
+  credentialId?: string | null;
   onChoose: (folder: DriveFolderEntry, path: string) => void;
   onClose: () => void;
 }) {
@@ -1974,8 +1982,12 @@ function DriveFolderBrowser({
   const parent = trail[trail.length - 1];
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ['permissions', agentId, 'drive-folders', parent?.id ?? null],
-    queryFn: () => permissions.listDriveFolders(agentId, parent ? { parentId: parent.id } : {}),
+    // The credential is part of the key: two accounts share folder ids like 'root'.
+    queryKey: ['permissions', agentId, 'drive-folders', credentialId ?? null, parent?.id ?? null],
+    queryFn: () => permissions.listDriveFolders(agentId, {
+      ...(credentialId ? { credentialId } : {}),
+      ...(parent ? { parentId: parent.id } : {}),
+    }),
   });
 
   const pathTo = (folder: DriveFolderEntry) => [...trail, folder].map((f) => f.name).join('/');
@@ -2047,7 +2059,7 @@ function DriveFolderBrowser({
   );
 }
 
-function DrivePathEditor({ agentId }: DrivePathEditorProps) {
+function DrivePathEditor({ agentId, credentialId }: DrivePathEditorProps) {
   const queryClient = useQueryClient();
   const [newFolderId, setNewFolderId] = useState('');
   const [newLabel, setNewLabel] = useState('');
@@ -2205,6 +2217,7 @@ function DrivePathEditor({ agentId }: DrivePathEditorProps) {
             {browsing && (
               <DriveFolderBrowser
                 agentId={agentId}
+                credentialId={credentialId}
                 onChoose={(folder, path) => {
                   setNewFolderId(folder.id);
                   if (!newLabel.trim()) setNewLabel(path);

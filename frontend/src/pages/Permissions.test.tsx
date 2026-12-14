@@ -392,6 +392,22 @@ describe('Permissions page', () => {
       });
     });
 
+    it('browses the account of the instance that is open, not the agent\'s default Drive account', async () => {
+      vi.mocked(permissions.listDriveFolders).mockImplementation(async (_agentId, opts) => {
+        if (!opts?.parentId) return { folders: [{ id: 'root', name: 'My Drive' }] };
+        return { folders: [{ id: 'FOLDER_CLIENTS', name: 'Clients' }] };
+      });
+      await openEditor();
+
+      fireEvent.click(screen.getByRole('button', { name: /^Browse$/ }));
+      fireEvent.click(await screen.findByRole('button', { name: /^Open My Drive$/ }));
+      await screen.findByRole('button', { name: /^Open Clients$/ });
+
+      // Top level and every level below it name the instance's credential.
+      expect(permissions.listDriveFolders).toHaveBeenCalledWith('a1', { credentialId: 'cred-1' });
+      expect(permissions.listDriveFolders).toHaveBeenCalledWith('a1', { credentialId: 'cred-1', parentId: 'root' });
+    });
+
     it('says when the folders cannot be listed instead of failing silently', async () => {
       vi.mocked(permissions.listDriveFolders).mockRejectedValue(new ApiError('INVALID_TOKEN', 'Google token expired'));
       await openEditor();
