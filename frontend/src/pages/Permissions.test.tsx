@@ -431,6 +431,112 @@ describe('Permissions page', () => {
       });
       expect(await screen.findByText(/Folders not listed: blocked/)).toBeInTheDocument();
     });
+
+    /**
+     * Drive has one read/write setting: the folders. The service level that
+     * every other service shows would be a second one, so Drive gets a plain
+     * on/off in its place.
+     */
+    describe('one permission control', () => {
+      it('offers On and Off in place of the None / Read / Full levels', async () => {
+        await openEditor();
+
+        expect(screen.getByRole('radio', { name: /^On\b/ })).toBeChecked();
+        expect(screen.getByRole('radio', { name: /^Off\b/ })).not.toBeChecked();
+        expect(screen.queryByText('Permission Level')).not.toBeInTheDocument();
+        expect(screen.queryByRole('radio', { name: /Read Only/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole('radio', { name: /Read \+ Write/ })).not.toBeInTheDocument();
+      });
+
+      it('turns Drive off and back on through the instance level', async () => {
+        vi.mocked(permissions.setInstanceLevel).mockResolvedValue({} as any);
+        await openEditor();
+
+        fireEvent.click(screen.getByRole('radio', { name: /^Off\b/ }));
+        await waitFor(() => expect(permissions.setInstanceLevel).toHaveBeenCalledWith('i-drive', 'none', { preserveTools: true }));
+      });
+
+      it('turns Drive on without resetting the tool permissions stored for the account', async () => {
+        vi.mocked(permissions.setInstanceLevel).mockResolvedValue({} as any);
+        vi.mocked(permissions.getInstanceConfig).mockResolvedValue({ ...driveInstance, permissionLevel: 'none', enabled: false, tools: [] } as any);
+        render(<Permissions />, { wrapper: createWrapper() });
+        await expandAgent();
+        fireEvent.click(screen.getByText('drive@example.com'));
+
+        fireEvent.click(await screen.findByRole('radio', { name: /^On\b/ }));
+        await waitFor(() => expect(permissions.setInstanceLevel).toHaveBeenCalledWith('i-drive', 'full', { preserveTools: true }));
+      });
+
+      it('shows On for an account whose stored level is Read, since read/write now lives in the folders', async () => {
+        vi.mocked(permissions.getInstanceConfig).mockResolvedValue({ ...driveInstance, permissionLevel: 'read', tools: [] } as any);
+        await openEditor();
+        expect(screen.getByRole('radio', { name: /^On\b/ })).toBeChecked();
+      });
+
+      it('says the folders are shared by every Drive account on the agent', async () => {
+        await openEditor();
+        expect(screen.getByText('What the agent can reach')).toBeInTheDocument();
+        expect(screen.getByText(/shared by every Drive account on this agent/i)).toBeInTheDocument();
+      });
+
+      it('says the agent is read only when no folder allows writing', async () => {
+        vi.mocked(permissions.getDrivePathConfig).mockResolvedValue({ defaultLevel: 'read', rules: [docsRule], writesPossible: false });
+        await openEditor();
+        expect(screen.getByText(/Read only: no folder allows writing/)).toBeInTheDocument();
+      });
+
+      it('names the folders the agent can write to when the default is not write', async () => {
+        vi.mocked(permissions.getDrivePathConfig).mockResolvedValue({
+          defaultLevel: 'read',
+          rules: [docsRule, { folderId: 'FOLDER_ACME', label: 'Clients/Acme', permission: 'write' }],
+          writesPossible: true,
+        });
+        await openEditor();
+        expect(screen.getByText(/Can create and update files in: Clients\/Acme\./)).toBeInTheDocument();
+      });
+
+      it('says writes are possible everywhere else when the default is write', async () => {
+        vi.mocked(permissions.getDrivePathConfig).mockResolvedValue({ defaultLevel: 'write', rules: [docsRule], writesPossible: true });
+        await openEditor();
+        expect(screen.getByText(/Can create and update files everywhere except/)).toBeInTheDocument();
+      });
+
+      it('flags an account whose write tools are blocked under Advanced, and clears the block on request', async () => {
+        vi.mocked(permissions.getDrivePathConfig).mockResolvedValue({ defaultLevel: 'write', rules: [], writesPossible: true });
+        vi.mocked(permissions.getInstanceConfig).mockResolvedValue({
+          ...driveInstance,
+          permissionLevel: 'read',
+          tools: [
+            { toolName: 'drive_list_files', description: '', permission: 'allow', isDefault: true },
+            { toolName: 'drive_create_file', description: '', permission: 'block', isDefault: false },
+            { toolName: 'drive_update_file', description: '', permission: 'block', isDefault: false },
+            { toolName: 'drive_delete_file', description: '', permission: 'block', isDefault: true },
+          ],
+        } as any);
+        vi.mocked(permissions.setInstanceToolPermission).mockResolvedValue({} as any);
+        await openEditor();
+
+        expect(screen.getByText(/blocked for this account under Advanced/)).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /Clear the block/ }));
+
+        await waitFor(() => {
+          expect(permissions.setInstanceToolPermission).toHaveBeenCalledWith('i-drive', 'drive_create_file', 'require_approval');
+          expect(permissions.setInstanceToolPermission).toHaveBeenCalledWith('i-drive', 'drive_update_file', 'require_approval');
+        });
+        // A tool that is blocked for everyone is not part of this.
+        expect(permissions.setInstanceToolPermission).not.toHaveBeenCalledWith('i-drive', 'drive_delete_file', expect.anything());
+      });
+
+      it('does not flag stored blocks when no folder is writable anyway', async () => {
+        vi.mocked(permissions.getDrivePathConfig).mockResolvedValue({ defaultLevel: 'read', rules: [], writesPossible: false });
+        vi.mocked(permissions.getInstanceConfig).mockResolvedValue({
+          ...driveInstance,
+          tools: [{ toolName: 'drive_create_file', description: '', permission: 'block', isDefault: false }],
+        } as any);
+        await openEditor();
+        expect(screen.queryByText(/blocked for this account under Advanced/)).not.toBeInTheDocument();
+      });
+    });
   });
 
   describe('a Memory instance', () => {
@@ -616,6 +722,16 @@ describe('Permissions page', () => {
       fireEvent.click(screen.getByText('one@example.com'));
 
       expect(await screen.findByText(/Which account should this instance use/)).toBeInTheDocument();
+    });
+
+    it('keeps the None / Read / Full levels for a service other than Drive', async () => {
+      render(<Permissions />, { wrapper: createWrapper() });
+      await expandAgent();
+      fireEvent.click(screen.getByText('one@example.com'));
+
+      expect(await screen.findByText('Permission Level')).toBeInTheDocument();
+      expect(screen.getByRole('radio', { name: /Read Only/ })).toBeInTheDocument();
+      expect(screen.getByRole('radio', { name: /Read \+ Write/ })).toBeInTheDocument();
     });
 
     it('shows no account section at all for Skills, which needs no sign-in', async () => {

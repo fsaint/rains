@@ -193,6 +193,14 @@ const credentialStatusColors: Record<string, string> = {
   not_linked: 'text-gray-400',
 };
 
+/**
+ * Drive's write tools, mirroring `permissions.write` in
+ * servers/src/drive/definition.ts. Used only to spot an account whose write
+ * tools are stored as blocked; what the agent may actually do is decided by
+ * the backend, never from this list.
+ */
+const DRIVE_WRITE_TOOLS: readonly string[] = ['drive_create_file', 'drive_update_file'];
+
 const permissionLevelBadge: Record<PermissionLevel, { label: string; color: string }> = {
   none: { label: 'Off', color: 'bg-gray-100 text-gray-500' },
   read: { label: 'Read Only', color: 'bg-trust-blue/10 text-trust-blue' },
@@ -1203,7 +1211,13 @@ function InstanceConfigModal({ instanceId, authRequired, onClose, onUpdate }: In
   });
 
   const setLevelMutation = useMutation({
-    mutationFn: (level: PermissionLevel) => permissions.setInstanceLevel(instanceId, level),
+    // Drive's control is on/off, not a level: turning it back on must leave
+    // the account's stored tool permissions alone, or "On" would quietly lift
+    // a block set under Advanced.
+    mutationFn: (level: PermissionLevel) =>
+      config?.serviceType === 'drive'
+        ? permissions.setInstanceLevel(instanceId, level, { preserveTools: true })
+        : permissions.setInstanceLevel(instanceId, level),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['permissions'] });
       onUpdate();
@@ -1238,6 +1252,29 @@ function InstanceConfigModal({ instanceId, authRequired, onClose, onUpdate }: In
   });
 
   const currentLevel = config?.permissionLevel || 'none';
+
+  // Drive has one read/write setting, the folders (DrivePathEditor), so the
+  // service level shrinks to on/off here. "On" is whatever is not "none": an
+  // account whose stored level is Read or Custom is still on.
+  const isDrive = config?.serviceType === 'drive';
+  const levelChoices: ReadonlyArray<'none' | 'read' | 'full'> = isDrive ? ['full', 'none'] : ['none', 'read', 'full'];
+  const isLevelSelected = (level: 'none' | 'read' | 'full') =>
+    isDrive ? (level === 'none') === (currentLevel === 'none') : currentLevel === level;
+
+  // Write tools this account has stored as blocked. With folders deciding
+  // read/write, such a block is the one thing left that can stop writes the
+  // folders allow, so the folder card points at it instead of leaving the
+  // owner to find it under Advanced.
+  const blockedDriveWriteTools = isDrive
+    ? (config?.tools ?? []).filter((t) => DRIVE_WRITE_TOOLS.includes(t.toolName) && t.permission === 'block').map((t) => t.toolName)
+    : [];
+  const clearDriveWriteBlocks = () => {
+    for (const toolName of blockedDriveWriteTools) {
+      // Set explicitly rather than reset: a reset can fall back to an
+      // agent-level row that is itself a block.
+      setToolPermissionMutation.mutate({ toolName, permission: 'require_approval' });
+    }
+  };
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
@@ -1309,16 +1346,20 @@ function InstanceConfigModal({ instanceId, authRequired, onClose, onUpdate }: In
               <div className="flex items-center gap-3 mb-4">
                 <Shield className="w-5 h-5 text-gray-400" />
                 <div>
-                  <div className="font-medium text-reins-navy">Permission Level</div>
+                  <div className="font-medium text-reins-navy">{isDrive ? 'Drive access' : 'Permission Level'}</div>
                   <div className="text-sm text-gray-500">
-                    Choose what this agent can do with this service
+                    {isDrive
+                      ? 'Turn Drive on or off for this account. What the agent can read and change is set by folder, below.'
+                      : 'Choose what this agent can do with this service'}
                   </div>
                 </div>
               </div>
 
               <div className="space-y-2">
-                {(['none', 'read', 'full'] as const).map((level) => {
+                {levelChoices.map((level) => {
+                  const selected = isLevelSelected(level);
                   const getDescription = () => {
+                    if (isDrive && level === 'full') return 'The agent can use Drive, within the folders below.';
                     if (level === 'none') return permissionLevelDescriptions.none.description;
                     const serviceDetails = servicePermissionDetails[config.serviceType];
                     if (serviceDetails && (level === 'read' || level === 'full')) {
@@ -1331,7 +1372,7 @@ function InstanceConfigModal({ instanceId, authRequired, onClose, onUpdate }: In
                     <label
                       key={level}
                       className={`flex items-start gap-3 p-3 rounded-lg cursor-pointer transition-colors ${
-                        currentLevel === level
+                        selected
                           ? 'bg-trust-blue/10 border-2 border-trust-blue'
                           : 'bg-white border-2 border-gray-200 hover:border-gray-300'
                       } ${setLevelMutation.isPending ? 'opacity-50 cursor-wait' : ''}`}
@@ -1340,28 +1381,28 @@ function InstanceConfigModal({ instanceId, authRequired, onClose, onUpdate }: In
                         type="radio"
                         name="permissionLevel"
                         value={level}
-                        checked={currentLevel === level}
+                        checked={selected}
                         onChange={() => setLevelMutation.mutate(level)}
                         disabled={setLevelMutation.isPending}
                         className="mt-1 h-4 w-4 text-trust-blue focus:ring-trust-blue"
                       />
                       <div className="flex-1">
                         <div className="font-medium text-reins-navy">
-                          {permissionLevelDescriptions[level].label}
+                          {isDrive && level === 'full' ? 'On' : permissionLevelDescriptions[level].label}
                         </div>
                         <div className="text-sm text-gray-500">{getDescription()}</div>
                       </div>
-                      {currentLevel === level && !setLevelMutation.isPending && (
+                      {selected && !setLevelMutation.isPending && (
                         <CheckCircle className="w-5 h-5 text-trust-blue mt-0.5" />
                       )}
-                      {currentLevel === level && setLevelMutation.isPending && (
+                      {selected && setLevelMutation.isPending && (
                         <div className="w-5 h-5 border-2 border-trust-blue border-t-transparent rounded-full animate-spin mt-0.5" />
                       )}
                     </label>
                   );
                 })}
 
-                {currentLevel === 'custom' && (
+                {currentLevel === 'custom' && !isDrive && (
                   <div className="flex items-start gap-3 p-3 rounded-lg bg-caution-amber/10 border-2 border-caution-amber">
                     <div className="mt-1 h-4 w-4 rounded-full border-2 border-caution-amber bg-caution-amber flex items-center justify-center">
                       <div className="w-2 h-2 rounded-full bg-white" />
@@ -1379,6 +1420,17 @@ function InstanceConfigModal({ instanceId, authRequired, onClose, onUpdate }: In
                 )}
               </div>
             </div>
+
+            {/* Drive: the one read/write setting, straight under on/off */}
+            {isDrive && currentLevel !== 'none' && (
+              <DrivePathEditor
+                agentId={config.agentId}
+                credentialId={config.credentialId}
+                blockedWriteTools={blockedDriveWriteTools}
+                onClearWriteBlocks={clearDriveWriteBlocks}
+                clearingWriteBlocks={setToolPermissionMutation.isPending}
+              />
+            )}
 
             {/* Skills: pick what the agent can use, in place of an account */}
             {config.serviceType === 'skills' && (
@@ -1541,11 +1593,6 @@ function InstanceConfigModal({ instanceId, authRequired, onClose, onUpdate }: In
                   </div>
                 )}
               </div>
-            )}
-
-            {/* Drive: Path-Based Permissions */}
-            {config.serviceType === 'drive' && currentLevel !== 'none' && (
-              <DrivePathEditor agentId={config.agentId} credentialId={config.credentialId} />
             )}
 
             {/* Memory: which scopes this agent may reach */}
@@ -1827,10 +1874,40 @@ function HermeneutixProjectEditor({ instance }: {
 // Drive Path-Based Permissions Editor
 // ============================================================================
 
+/**
+ * One line saying where the agent can create and update files, from the same
+ * `writesPossible` the backend uses to decide whether the write tools exist.
+ */
+function driveWriteSummary(config: DrivePathConfig | undefined): string {
+  const defaultLevel = config?.defaultLevel ?? 'write';
+  const rules = config?.rules ?? [];
+  const writesPossible = config?.writesPossible ?? (defaultLevel === 'write' || rules.some((r) => r.permission === 'write'));
+  const names = (level: DrivePathRule['permission']) =>
+    rules.filter((r) => r.permission === level).map((r) => r.label || r.folderId);
+
+  if (!writesPossible) {
+    const readable = defaultLevel === 'read' || names('read').length > 0;
+    return readable
+      ? 'Read only: no folder allows writing, so the agent is not offered the tools that create or update files.'
+      : 'Nothing in Drive is reachable yet. Add a folder below.';
+  }
+  if (defaultLevel === 'write') {
+    const exceptions = [...names('read'), ...names('blocked')];
+    return exceptions.length > 0
+      ? `Can create and update files everywhere except: ${exceptions.join(', ')}.`
+      : 'Can create and update files anywhere in Drive.';
+  }
+  return `Can create and update files in: ${names('write').join(', ')}.`;
+}
+
 interface DrivePathEditorProps {
   agentId: string;
   /** The Google account of the Drive instance being edited; the folder browser lists this one. */
   credentialId?: string | null;
+  /** Write tools this account has stored as blocked under Advanced. */
+  blockedWriteTools?: string[];
+  onClearWriteBlocks?: () => void;
+  clearingWriteBlocks?: boolean;
 }
 
 /**
@@ -2059,7 +2136,13 @@ function DriveFolderBrowser({
   );
 }
 
-function DrivePathEditor({ agentId, credentialId }: DrivePathEditorProps) {
+function DrivePathEditor({
+  agentId,
+  credentialId,
+  blockedWriteTools = [],
+  onClearWriteBlocks,
+  clearingWriteBlocks = false,
+}: DrivePathEditorProps) {
   const queryClient = useQueryClient();
   const [newFolderId, setNewFolderId] = useState('');
   const [newLabel, setNewLabel] = useState('');
@@ -2076,7 +2159,9 @@ function DrivePathEditor({ agentId, credentialId }: DrivePathEditorProps) {
   const updateMutation = useMutation({
     mutationFn: (updated: DrivePathConfig) => permissions.setDrivePathConfig(agentId, updated),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['permissions', agentId, 'drive-path-config'] });
+      // Everything under 'permissions', not just this config: the Read Only /
+      // Read + Write badge on each Drive card is derived from the folders.
+      queryClient.invalidateQueries({ queryKey: ['permissions'] });
     },
   });
 
@@ -2116,6 +2201,7 @@ function DrivePathEditor({ agentId, credentialId }: DrivePathEditorProps) {
 
   const defaultLevel = config?.defaultLevel ?? 'write';
   const rules = config?.rules ?? [];
+  const writesPossible = config?.writesPossible ?? (defaultLevel === 'write' || rules.some((r) => r.permission === 'write'));
 
   const levelColors: Record<string, string> = {
     read: 'bg-trust-blue/10 text-trust-blue',
@@ -2127,13 +2213,40 @@ function DrivePathEditor({ agentId, credentialId }: DrivePathEditorProps) {
     <div className="border border-gray-200 rounded-lg overflow-hidden">
       <div className="px-4 py-3 bg-gray-50 border-b border-gray-200 flex items-center gap-2">
         <HardDrive className="w-4 h-4 text-gray-400" />
-        <span className="text-sm font-medium text-gray-700">Folder Permissions</span>
+        <div>
+          <div className="text-sm font-medium text-gray-700">What the agent can reach</div>
+          <div className="text-xs text-gray-500">
+            This is the only read/write setting for Drive. It is shared by every Drive account on this agent.
+          </div>
+        </div>
       </div>
 
       <div className="p-4 space-y-4">
+        {/* Where writes are possible, in one line */}
+        <p className="text-sm text-reins-navy">{driveWriteSummary(config)}</p>
+
+        {/* An account-level block that the folders cannot explain */}
+        {writesPossible && blockedWriteTools.length > 0 && (
+          <div className="flex items-start gap-2 bg-caution-amber/5 border border-caution-amber/20 rounded-lg p-3">
+            <AlertCircle className="w-4 h-4 text-caution-amber shrink-0 mt-0.5" />
+            <div className="flex-1 text-xs text-gray-600">
+              Creating and updating files is blocked for this account under Advanced, so the agent cannot write
+              through it even where a folder allows it.
+              <button
+                type="button"
+                onClick={onClearWriteBlocks}
+                disabled={clearingWriteBlocks}
+                className="block mt-1 font-medium text-trust-blue hover:text-blue-700 disabled:opacity-50"
+              >
+                Clear the block (changes will ask for your approval)
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Default Level */}
         <div>
-          <div className="text-xs font-medium text-gray-500 uppercase tracking-wide mb-2">Default (all folders)</div>
+          <div className="text-xs font-medium text-gray-500 uppercase tracking-wide mb-2">Everywhere else</div>
           <div className="flex gap-2">
             {(['read', 'write', 'blocked'] as const).map((level) => (
               <button

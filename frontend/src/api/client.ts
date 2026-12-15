@@ -538,6 +538,12 @@ export interface DriveFolderListing {
 export interface DrivePathConfig {
   defaultLevel: 'read' | 'write' | 'blocked';
   rules: DrivePathRule[];
+  /**
+   * Whether any folder (or the default) is writable. Derived by the server on
+   * every read and ignored on save; when false the agent is not offered
+   * Drive's write tools at all.
+   */
+  writesPossible?: boolean;
 }
 
 // Permissions
@@ -656,10 +662,15 @@ export const permissions = {
   deleteInstance: (instanceId: string) =>
     request<void>(`/permissions/instances/${instanceId}`, { method: 'DELETE' }),
 
-  setInstanceLevel: (instanceId: string, level: PermissionLevel) =>
+  /**
+   * `preserveTools` turns the instance on or off and leaves its stored
+   * per-tool permissions as they are, instead of resetting them to the
+   * level's defaults.
+   */
+  setInstanceLevel: (instanceId: string, level: PermissionLevel, options?: { preserveTools?: boolean }) =>
     request<InstanceConfig>(`/permissions/instances/${instanceId}/level`, {
       method: 'PUT',
-      body: JSON.stringify({ level }),
+      body: JSON.stringify(options?.preserveTools ? { level, preserveTools: true } : { level }),
     }),
 
   setInstanceToolPermission: (instanceId: string, toolName: string, permission: ToolPermission) =>

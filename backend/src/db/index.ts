@@ -8,6 +8,7 @@ import { config } from '../config/index.js';
 import { findTemplatesDir } from '../config/templates.js';
 import * as schema from './schema.js';
 import { migrateDeployedAgents } from './migrate-deployed-agents.js';
+import { migrateDriveLevels } from './migrate-drive-levels.js';
 
 
 const DATABASE_URL = config.databaseUrl;
@@ -553,6 +554,17 @@ export async function initializeDatabase() {
     EXCEPTION WHEN duplicate_column THEN NULL;
     END $$
   `;
+
+  // Drive's old service level folds into the folder config, once. Placed here
+  // because it needs path_rules (just above) plus agent_service_instances and
+  // agent_tool_permissions, both created earlier. A failure must not stop the
+  // boot: nothing widens without it (a Read agent keeps its stored blocks),
+  // it leaves no marker, and so it is retried on the next start.
+  try {
+    await migrateDriveLevels(client);
+  } catch (err) {
+    console.error('[db] Drive level conversion failed; Read agents keep their stored blocks and it will retry on next boot:', err);
+  }
 
   // Create telegram_link_codes table
   await sql`

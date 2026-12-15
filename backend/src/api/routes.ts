@@ -136,7 +136,7 @@ import {
   checkAccess,
   checkoutTrialEnd,
 } from '../services/billing.js';
-import { validateDrivePathRules, isDrivePermissionLevel, DrivePathRuleValidationError, normalizeDriveFolderId } from '../services/drive-path-rules.js';
+import { validateDrivePathRules, isDrivePermissionLevel, DrivePathRuleValidationError, normalizeDriveFolderId, driveWritesPossible } from '../services/drive-path-rules.js';
 import { nanoid } from 'nanoid';
 import {
   CreateAgentSchema,
@@ -957,8 +957,10 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     '/api/permissions/:agentId/drive/path-config',
     async (request, _reply) => {
       const { agentId } = request.params;
-      const data = await getDrivePathConfig(agentId);
-      return { data };
+      const config = await getDrivePathConfig(agentId);
+      // Derived here so the dashboard shows the same answer the tool policy
+      // uses, without re-implementing the rule.
+      return { data: { ...config, writesPossible: driveWritesPossible(config) } };
     }
   );
 
@@ -987,8 +989,10 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         throw err;
       }
       await setDrivePathConfig(agentId, { defaultLevel, rules: normalisedRules });
-      const data = await getDrivePathConfig(agentId);
-      return { data };
+      const config = await getDrivePathConfig(agentId);
+      // Derived here so the dashboard shows the same answer the tool policy
+      // uses, without re-implementing the rule.
+      return { data: { ...config, writesPossible: driveWritesPossible(config) } };
     }
   );
 
@@ -1381,7 +1385,11 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         error: { code: 'VALIDATION_ERROR', message: `level must be one of: ${validLevels.join(', ')}` },
       });
     }
-    await setInstancePermissionLevel(request.params.instanceId, level);
+    // preserveTools: turn the instance on (or off) and leave its stored
+    // per-tool permissions alone, instead of rewriting them to the level's
+    // defaults. Only ever narrower than a plain level change.
+    const preserveToolPermissions = (request.body as { preserveTools?: unknown }).preserveTools === true;
+    await setInstancePermissionLevel(request.params.instanceId, level, { preserveToolPermissions });
     const config = await getInstanceConfig(request.params.instanceId);
     return { data: config };
   });

@@ -119,6 +119,63 @@ export function validateDrivePathRules(input: unknown): DrivePathRuleEntry[] {
   });
 }
 
+/**
+ * Decode a stored `path_rules` value, or null when it is not a usable config.
+ *
+ * The one decoder for the column: getDrivePathConfig fails closed on null, and
+ * the one-time level conversion skips the agent. Rules are checked only as
+ * far as being usable (a folder id and a known level); the route does the
+ * full validation and normalisation on save.
+ */
+export function parseDrivePathConfig(raw: string): DrivePathConfig | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const value = parsed as Record<string, unknown>;
+  if (!isDrivePermissionLevel(value.defaultLevel) || !Array.isArray(value.rules)) return null;
+  // Every rule must at least be matchable. A stray `null` or a rule with no
+  // level would otherwise throw wherever the rules are walked — on every
+  // permission read for the agent.
+  const rulesUsable = value.rules.every(
+    (rule) =>
+      !!rule &&
+      typeof rule === 'object' &&
+      typeof (rule as Record<string, unknown>).folderId === 'string' &&
+      isDrivePermissionLevel((rule as Record<string, unknown>).permission)
+  );
+  if (!rulesUsable) return null;
+  return parsed as DrivePathConfig;
+}
+
+/**
+ * Can this agent write anywhere in Drive under its folder config?
+ *
+ * The single definition of "does Drive have write access": the write tools are
+ * offered to an agent only when this is true (see applyDriveFolderOverlay in
+ * permissions.ts). A config with no writable default and no writable folder
+ * means every create or update would be refused by the handler, so the tools
+ * are withheld instead of raising an approval that can only fail.
+ */
+export function driveWritesPossible(config: DrivePathConfig): boolean {
+  return config.defaultLevel === 'write' || config.rules.some((rule) => rule.permission === 'write');
+}
+
+/**
+ * The same config with every `write` lowered to `read`. Never raises a level,
+ * so `blocked` stays `blocked`. Used by the one-time conversion of agents that
+ * held Drive at the old service-level "Read".
+ */
+export function capDriveConfigAtRead(config: DrivePathConfig): DrivePathConfig {
+  return {
+    defaultLevel: config.defaultLevel === 'write' ? 'read' : config.defaultLevel,
+    rules: config.rules.map((rule) => (rule.permission === 'write' ? { ...rule, permission: 'read' as const } : rule)),
+  };
+}
+
 export function isDrivePermissionLevel(value: unknown): value is DrivePathConfig['defaultLevel'] {
   return typeof value === 'string' && (DRIVE_PERMISSION_LEVELS as readonly string[]).includes(value);
 }

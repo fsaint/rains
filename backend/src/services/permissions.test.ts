@@ -144,7 +144,7 @@ vi.mock('@reins/servers', () => {
 });
 
 import { db, client } from '../db/index.js';
-import { agents, credentials, agentServiceInstances, agentServiceCredentials, agentServiceAccess } from '../db/schema.js';
+import { agents, credentials, agentServiceInstances, agentServiceCredentials, agentServiceAccess, agentToolPermissions } from '../db/schema.js';
 import {
   getPermissionMatrix,
   getAgentServiceConfig,
@@ -172,6 +172,8 @@ import {
   parseInstanceConfig,
   getDrivePathConfig,
   setDrivePathConfig,
+  getEffectiveInstancePermissions,
+  setInstancePermissionLevel,
   ServiceCombinationError,
   UnauthenticatedEndpointsOpenError,
   enableDefaultServices,
@@ -1404,6 +1406,130 @@ describe('Permission Service', () => {
       await expect(getDrivePathConfig('agent-1')).resolves.toEqual({ defaultLevel: 'blocked', rules: [] });
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('agent-1'));
       warn.mockRestore();
+    });
+  });
+
+  /**
+   * Drive's write tools follow the folder config: they exist only when some
+   * folder (or the default) is writable. The overlay may only ever narrow —
+   * a stored block stays a block, and no other service is touched.
+   */
+  describe('Drive write tools follow the folder config', () => {
+    const cfg = (defaultLevel: string, rules: unknown[] = []) => JSON.stringify({ defaultLevel, rules });
+
+    const instanceTables = (opts: { serviceType?: string; pathRules?: string | null; overrides?: unknown[] }) =>
+      mockTables(
+        new Map<object, unknown[]>([
+          [agentServiceInstances, [{ id: 'inst-1', agentId: 'agent-1', serviceType: opts.serviceType ?? 'drive', enabled: true }]],
+          [agentToolPermissions, opts.overrides ?? []],
+          [agentServiceAccess, opts.pathRules === undefined ? [] : [{ enabled: true, pathRules: opts.pathRules }]],
+        ])
+      );
+
+    it('blocks the write tools when no folder is writable', async () => {
+      instanceTables({ pathRules: cfg('read') });
+      const { tools } = await getEffectiveInstancePermissions('inst-1');
+      expect(tools.drive_create_file).toBe('block');
+      expect(tools.drive_update_file).toBe('block');
+      expect(tools.drive_read_file).toBe('allow');
+    });
+
+    it('blocks the write tools when everything is blocked', async () => {
+      instanceTables({ pathRules: cfg('blocked') });
+      const { tools } = await getEffectiveInstancePermissions('inst-1');
+      expect(tools.drive_create_file).toBe('block');
+      expect(tools.drive_update_file).toBe('block');
+    });
+
+    it('offers the write tools, with approval, once a single folder is writable', async () => {
+      instanceTables({ pathRules: cfg('read', [{ folderId: 'f1', permission: 'write' }]) });
+      const { tools } = await getEffectiveInstancePermissions('inst-1');
+      expect(tools.drive_create_file).toBe('require_approval');
+      expect(tools.drive_update_file).toBe('require_approval');
+    });
+
+    it('offers the write tools when the agent has no folder config at all', async () => {
+      instanceTables({});
+      const { tools } = await getEffectiveInstancePermissions('inst-1');
+      expect(tools.drive_create_file).toBe('require_approval');
+    });
+
+    it('keeps a stored block even when folders allow writing', async () => {
+      instanceTables({
+        pathRules: cfg('write'),
+        overrides: [{ instanceId: 'inst-1', toolName: 'drive_update_file', permission: 'block' }],
+      });
+      const { tools } = await getEffectiveInstancePermissions('inst-1');
+      expect(tools.drive_update_file).toBe('block');
+      expect(tools.drive_create_file).toBe('require_approval');
+    });
+
+    it('keeps a stored allow when folders allow writing, and overrides it when they do not', async () => {
+      const overrides = [{ instanceId: 'inst-1', toolName: 'drive_create_file', permission: 'allow' }];
+      instanceTables({ pathRules: cfg('write'), overrides });
+      expect((await getEffectiveInstancePermissions('inst-1')).tools.drive_create_file).toBe('allow');
+
+      instanceTables({ pathRules: cfg('read'), overrides });
+      expect((await getEffectiveInstancePermissions('inst-1')).tools.drive_create_file).toBe('block');
+    });
+
+    it('fails closed on a malformed folder config', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      instanceTables({ pathRules: '{not json' });
+      const { tools } = await getEffectiveInstancePermissions('inst-1');
+      expect(tools.drive_create_file).toBe('block');
+      warn.mockRestore();
+    });
+
+    it('does not touch another service, whatever the Drive folder config says', async () => {
+      instanceTables({ serviceType: 'calendar', pathRules: cfg('blocked') });
+      const { tools } = await getEffectiveInstancePermissions('inst-1');
+      expect(tools.calendar_create_event).toBe('require_approval');
+    });
+
+    it('applies on the legacy path for agents that predate instances', async () => {
+      mockTables(
+        new Map<object, unknown[]>([
+          [agentServiceAccess, [{ enabled: true, pathRules: cfg('read') }]],
+          [agentToolPermissions, []],
+        ])
+      );
+      const result = await getEffectivePermissions('agent-1', 'drive');
+      expect(result.enabled).toBe(true);
+      expect(result.tools.drive_create_file).toBe('block');
+      expect(result.tools.drive_list_files).toBe('allow');
+
+      const access = await canAccessTool('agent-1', 'drive', 'drive_create_file');
+      expect(access.allowed).toBe(false);
+    });
+  });
+
+  /**
+   * Drive's dashboard control is on/off. Turning an account back on must not
+   * rewrite its tool rows to Full, or "On" would lift a block the owner set.
+   */
+  describe('setInstancePermissionLevel with preserveToolPermissions', () => {
+    const tables = () =>
+      mockTables(
+        new Map<object, unknown[]>([
+          [agentServiceInstances, [{ id: 'inst-1', agentId: 'agent-1', serviceType: 'drive', enabled: false }]],
+          [agentServiceAccess, [{ id: 'acc-1', agentId: 'agent-1', serviceType: 'drive', enabled: false }]],
+        ])
+      );
+
+    it('enables the instance and writes no tool permission', async () => {
+      const { updated, inserted } = tables();
+      await setInstancePermissionLevel('inst-1', 'full', { preserveToolPermissions: true });
+
+      expect(updated(agentServiceInstances)).toEqual([expect.objectContaining({ enabled: true })]);
+      expect(inserted(agentToolPermissions)).toEqual([]);
+      expect(updated(agentToolPermissions)).toEqual([]);
+    });
+
+    it('still rewrites the tool permissions for a plain level change', async () => {
+      const { inserted } = tables();
+      await setInstancePermissionLevel('inst-1', 'full');
+      expect(inserted(agentToolPermissions).length).toBeGreaterThan(0);
     });
   });
 

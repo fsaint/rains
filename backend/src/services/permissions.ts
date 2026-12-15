@@ -11,6 +11,7 @@ import { eq, and, inArray, isNull } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { serverManager } from '../mcp/server-manager.js';
 import { credentialVault } from '../credentials/vault.js';
+import { driveWritesPossible, parseDrivePathConfig } from './drive-path-rules.js';
 
 // Lazy-loaded registry (loaded on first use to avoid import ordering issues)
 let _registry: typeof import('@reins/servers') | null = null;
@@ -106,6 +107,34 @@ function getDefaultPermsFromDef(def: { permissions: PermissionPreset }): Record<
   for (const tool of def.permissions.write) result[tool] = defaultWritePermission(def.permissions, tool);
   for (const tool of def.permissions.blocked) result[tool] = 'block';
   return result;
+}
+
+/**
+ * Drive's write tools follow the agent's folder config.
+ *
+ * Folder rules are the one place Drive read/write is decided. When neither the
+ * default level nor any folder rule is `write`, every create or update would be
+ * refused inside the handler, so the write tools are blocked here instead:
+ * they drop out of tools/list and a call raises no approval that could only
+ * fail once granted.
+ *
+ * This only ever narrows. A stored `block` stays a block and a stored `allow`
+ * or `require_approval` is kept when writing is possible, so it can never hand
+ * an agent a tool its stored permissions withhold. Both effective-permission
+ * readers (instance and legacy) end with it — the MCP endpoint and the
+ * gateway-token HTTP routes resolve through those two, which is what keeps
+ * them from disagreeing about whether Drive is writable.
+ */
+async function applyDriveFolderOverlay(
+  agentId: string,
+  serviceType: string,
+  tools: Record<string, ToolPermission>,
+  preset: PermissionPreset | undefined
+): Promise<void> {
+  if (serviceType !== 'drive' || !preset) return;
+  const config = await getDrivePathConfig(agentId);
+  if (driveWritesPossible(config)) return;
+  for (const tool of preset.write) tools[tool] = 'block';
 }
 
 /**
@@ -786,6 +815,8 @@ export async function getEffectivePermissions(
   for (const override of toolOverrides) {
     tools[override.toolName] = override.permission as ToolPermission;
   }
+
+  await applyDriveFolderOverlay(agentId, serviceType, tools, def?.permissions);
 
   return { enabled: true, tools };
 }
@@ -1608,7 +1639,8 @@ export async function getInstanceConfig(instanceId: string): Promise<InstanceCon
  */
 export async function setInstancePermissionLevel(
   instanceId: string,
-  level: PermissionLevel
+  level: PermissionLevel,
+  options: { preserveToolPermissions?: boolean } = {}
 ): Promise<void> {
   const [instance] = await db
     .select()
@@ -1636,6 +1668,16 @@ export async function setInstancePermissionLevel(
   const registry = await getRegistry();
   const def = registry.serviceRegistry.get(instance.serviceType);
   if (!def) throw new Error(`Unknown service type: ${instance.serviceType}`);
+
+  // Turning a service back on without choosing a level: the stored per-tool
+  // rows stay exactly as they were. Drive's dashboard control is on/off only,
+  // and "On" must not quietly lift a block the owner set under Advanced.
+  // Still goes through setServiceAccess, which is where the service
+  // combination guard runs.
+  if (options.preserveToolPermissions) {
+    await setServiceAccess(instance.agentId, instance.serviceType, true);
+    return;
+  }
 
   const preset = def.permissions;
   const perms: Record<string, ToolPermission> = {};
@@ -1752,6 +1794,8 @@ export async function getEffectiveInstancePermissions(
     }
   }
 
+  await applyDriveFolderOverlay(instance.agentId, instance.serviceType, tools, def?.permissions);
+
   return { enabled: true, tools };
 }
 
@@ -1827,25 +1871,12 @@ export async function getDrivePathConfig(agentId: string): Promise<DrivePathConf
   // a row that exists but is corrupt is a different situation, and falling
   // through to 'write' there would silently grant full Drive access on a
   // column the owner did configure.
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    parsed = undefined;
-  }
-  if (!isDrivePathConfig(parsed)) {
+  const parsed = parseDrivePathConfig(raw);
+  if (!parsed) {
     console.warn(`[permissions] Malformed Drive path config for agent ${agentId}; failing closed to blocked`);
     return { defaultLevel: 'blocked', rules: [] };
   }
   return parsed;
-}
-
-const DRIVE_LEVELS: ReadonlySet<string> = new Set(['read', 'write', 'blocked']);
-
-function isDrivePathConfig(value: unknown): value is DrivePathConfig {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const v = value as Record<string, unknown>;
-  return typeof v.defaultLevel === 'string' && DRIVE_LEVELS.has(v.defaultLevel) && Array.isArray(v.rules);
 }
 
 /**

@@ -234,6 +234,8 @@ describe('PUT /api/permissions/:agentId/drive/path-config', () => {
         { folderId: FOLDER_A, label: 'Reports', permission: 'write' },
         { folderId: FOLDER_B, permission: 'blocked' },
       ],
+      // One writable folder is enough for the write tools to exist.
+      writesPossible: true,
     });
   });
 
@@ -309,7 +311,7 @@ describe('GET /api/permissions/:agentId/drive/path-config', () => {
     const res = await get();
 
     expect(res.statusCode).toBe(200);
-    expect(res.json().data).toEqual({ defaultLevel: 'write', rules: [] });
+    expect(res.json().data).toEqual({ defaultLevel: 'write', rules: [], writesPossible: true });
   });
 
   it('reads back what PUT stored', async () => {
@@ -324,6 +326,16 @@ describe('GET /api/permissions/:agentId/drive/path-config', () => {
     expect(res.json().data).toEqual({
       defaultLevel: 'blocked',
       rules: [{ folderId: FOLDER_A, label: 'Shared', permission: 'read' }],
+      // Nothing writable: the agent is not offered the write tools at all.
+      writesPossible: false,
     });
+  });
+
+  it('reports writes as possible only when the default or some folder is writable', async () => {
+    await put({ defaultLevel: 'read', rules: [] });
+    expect((await get()).json().data.writesPossible).toBe(false);
+
+    await put({ defaultLevel: 'read', rules: [{ folderId: FOLDER_A, permission: 'write' }] });
+    expect((await get()).json().data.writesPossible).toBe(true);
   });
 });
