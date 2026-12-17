@@ -18,7 +18,7 @@ import {
   parseInstanceConfig,
   type ToolPermission,
 } from '../services/permissions.js';
-import { approvalQueue, MAX_REVISIONS } from '../approvals/queue.js';
+import { approvalQueue, MAX_REVISIONS, type CancelReason } from '../approvals/queue.js';
 import { auditLogger } from '../audit/logger.js';
 import { credentialVault } from '../credentials/vault.js';
 import { sendReauthEmail } from '../services/email.js';
@@ -299,6 +299,143 @@ function pendingApprovalUserMessage(): string {
   return `The user has been asked for permission for this operation. Please check the Telegram permission request, or go to ${base}/approvals to approve.`;
 }
 
+/** Longest argument summary shown per sibling in OTHER_PENDING. */
+const SIBLING_SUMMARY_LIMIT = 120;
+
+function summarizeSiblingArgs(args: Record<string, unknown>): string {
+  const json = JSON.stringify(args ?? {});
+  return json.length > SIBLING_SUMMARY_LIMIT ? `${json.slice(0, SIBLING_SUMMARY_LIMIT - 1)}…` : json;
+}
+
+function minutesAgo(date: Date): string {
+  const mins = Math.max(0, Math.round((Date.now() - date.getTime()) / 60_000));
+  return mins === 0 ? 'just now' : `${mins} min ago`;
+}
+
+/**
+ * The OTHER_PENDING block appended to APPROVAL_PENDING, or '' when the agent
+ * has no other pending request for this tool. Same tool only: an edited
+ * message always repeats the same call, and other tools would only add noise.
+ */
+export async function renderOtherPending(agentId: string, toolName: string, approvalId: string): Promise<string> {
+  let found: Awaited<ReturnType<typeof approvalQueue.listPendingSiblings>>;
+  try {
+    found = await approvalQueue.listPendingSiblings(agentId, toolName, approvalId);
+  } catch (err) {
+    console.error('[agent-endpoint] listing pending siblings failed:', err);
+    return '';
+  }
+  if (!found || found.total === 0) return '';
+
+  const cancelTool = modelVisibleToolName(BUILTIN_TOOLS.cancelRequest);
+  const lines = found.siblings.map(
+    (s) => `  - jobId ${s.id} (${minutesAgo(s.requestedAt)}): ${summarizeSiblingArgs(s.arguments)}`
+  );
+  const more = found.total > found.siblings.length ? `\n  - …and ${found.total - found.siblings.length} more` : '';
+  const example = found.siblings[0]?.id ?? '<jobId>';
+  const noun = found.total === 1 ? 'earlier request' : 'earlier requests';
+  return (
+    `\n\nOTHER_PENDING: ${found.total} ${noun} for ${toolName} ${found.total === 1 ? 'is' : 'are'} still awaiting approval:\n` +
+    lines.join('\n') + more +
+    `\nIf this call REPLACES one of them (for example the user edited their message), take the old one back now: ` +
+    `${cancelTool}({"jobId":"${example}","reason":"replaced","replacedBy":"${approvalId}"}), then keep polling this jobId. ` +
+    `If that answers already_executed, the old call already ran: take THIS one back with reason "withdrawn" and tell the user. ` +
+    `If every request is intended, ignore this.`
+  );
+}
+
+/** Built-in cancel_request: the agent takes back its own pending approval. */
+async function handleCancelRequest(
+  agentId: string,
+  args: Record<string, unknown>,
+  requestId: string | number,
+  startTime: number
+): Promise<MCPResponse> {
+  const { jobId, reason: rawReason, replacedBy, note } = args as {
+    jobId?: unknown; reason?: unknown; replacedBy?: unknown; note?: unknown;
+  };
+
+  const invalid = (message: string): MCPResponse => ({
+    jsonrpc: '2.0', id: requestId,
+    error: { code: MCP_ERROR_CODES.INVALID_PARAMS, message, data: {} },
+  });
+
+  if (typeof jobId !== 'string' || !jobId) return invalid('jobId is required');
+  if (rawReason !== undefined && rawReason !== 'replaced' && rawReason !== 'withdrawn') {
+    return invalid('reason must be "replaced" or "withdrawn"');
+  }
+  const reason = (rawReason ?? 'replaced') as CancelReason;
+  const replacement = typeof replacedBy === 'string' && replacedBy ? replacedBy : undefined;
+  const comment = typeof note === 'string' && note ? note.slice(0, 500) : undefined;
+
+  const outcome = await approvalQueue.cancel(jobId, agentId, reason, comment, replacement);
+
+  if (outcome.outcome === 'not_found') {
+    await auditLogger.logToolCall(agentId, BUILTIN_TOOLS.cancelRequest, args, 'blocked', Date.now() - startTime, {
+      reason: 'Job not found or agent mismatch',
+      jobId,
+    });
+    // The same answer as get_result: never reveal that another agent's job exists.
+    return invalid(`Job not found: ${jobId}`);
+  }
+
+  let body: Record<string, unknown>;
+  if (outcome.outcome === 'cancelled') {
+    await auditLogger.logToolCall(agentId, BUILTIN_TOOLS.cancelRequest, args, 'success', Date.now() - startTime, {
+      jobId,
+      cancelReason: reason,
+      tool: outcome.request.tool,
+    });
+    body = {
+      status: 'cancelled',
+      jobId,
+      reason,
+      ...(outcome.request.replacedByApprovalId ? { replacedBy: outcome.request.replacedByApprovalId } : {}),
+      message: reason === 'replaced' && !outcome.request.replacedByApprovalId
+        ? 'Cancelled. Now make the corrected call; it will be shown to the user as replacing this one.'
+        : 'Cancelled. The user will not be asked about it again.',
+    };
+  } else {
+    const current = outcome.request;
+    await auditLogger.logToolCall(agentId, BUILTIN_TOOLS.cancelRequest, args, 'success', Date.now() - startTime, {
+      jobId,
+      reason: `Not pending (${current.status})`,
+    });
+    if (current.status === 'approved' && current.resultJson) {
+      let result: unknown;
+      try { result = JSON.parse(current.resultJson); } catch { result = { raw: current.resultJson }; }
+      body = {
+        status: 'already_executed',
+        jobId,
+        result,
+        instruction:
+          'The user already approved this and it ran. Do NOT make the call again. If you already made a ' +
+          `replacement call, take that one back with ${modelVisibleToolName(BUILTIN_TOOLS.cancelRequest)} ` +
+          '(reason "withdrawn"). Tell the user the original went through.',
+      };
+    } else if (current.status === 'approved') {
+      body = {
+        status: 'executing',
+        jobId,
+        instruction:
+          `The user already approved this and it is running; it cannot be stopped. Poll ` +
+          `${modelVisibleToolName(BUILTIN_TOOLS.getResult)} for its result and do NOT make the call again.`,
+      };
+    } else {
+      body = {
+        status: current.status,
+        jobId,
+        message: 'Nothing to cancel: this request is no longer pending and will not run.',
+      };
+    }
+  }
+
+  return {
+    jsonrpc: '2.0', id: requestId,
+    result: { content: [{ type: 'text', text: JSON.stringify(body) }] },
+  };
+}
+
 /** The other `pending`: the user approved and the executor is still running. */
 function approvedAwaitingResultMessage(): string {
   return 'The user approved this operation and it is still running. Keep polling; there is nothing for the user to do.';
@@ -517,13 +654,52 @@ async function handleListTools(
       'When completed, includes the result of the original tool call. ' +
       'When changes_requested, the human wants the call redone differently: read the "feedback" ' +
       'field, revise the original arguments accordingly, and call the ORIGINAL tool again with the ' +
-      'corrected arguments — do not ask the user for permission first and do not repeat the identical call.',
+      'corrected arguments — do not ask the user for permission first and do not repeat the identical call. ' +
+      'Returns cancelled when you (or another chat branch of yours) took the request back with cancel_request.',
     inputSchema: {
       type: 'object' as const,
       properties: {
         jobId: {
           type: 'string',
           description: 'The jobId returned by the original deferred tool call',
+        },
+      },
+      required: ['jobId'],
+    },
+  });
+
+  // Built-in: cancel_request — always present. An agent takes back its own
+  // pending approval, typically because the user edited their message and the
+  // corrected call is about to replace it.
+  tools.push({
+    name: BUILTIN_TOOLS.cancelRequest,
+    description:
+      'Take back one of YOUR OWN pending approval requests so the user is not asked to approve a stale call. ' +
+      'Use it when the user edits, corrects or retracts what they asked for while a request is still pending, ' +
+      'and when a tool response lists OTHER_PENDING requests that the new call replaces. ' +
+      'CANCEL FIRST, THEN make the corrected call. If the answer is already_executed, the original call ' +
+      'already ran: do NOT make the call again, tell the user what happened. ' +
+      'reason: "replaced" when a corrected call follows (or already exists, then pass its jobId as replacedBy); ' +
+      '"withdrawn" when nothing replaces it. Needs no approval and only affects your own requests.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        jobId: {
+          type: 'string',
+          description: 'The jobId of the pending request to take back',
+        },
+        reason: {
+          type: 'string',
+          enum: ['replaced', 'withdrawn'],
+          description: 'replaced: a corrected call follows or already exists. withdrawn: nothing replaces it. Default replaced.',
+        },
+        replacedBy: {
+          type: 'string',
+          description: 'Only if you already made the corrected call: its jobId, so the user sees which request replaced which.',
+        },
+        note: {
+          type: 'string',
+          description: 'Optional short reason shown to the user, e.g. "user changed the recipient".',
         },
       },
       required: ['jobId'],
@@ -1420,6 +1596,14 @@ async function handleCallTool(
       };
     } else if (currentApproval.status === 'expired') {
       jobResult = { status: 'expired', jobId };
+    } else if (currentApproval.status === 'cancelled') {
+      jobResult = {
+        status: 'cancelled',
+        jobId,
+        reason: currentApproval.cancelReason,
+        ...(currentApproval.replacedByApprovalId ? { replacedBy: currentApproval.replacedByApprovalId } : {}),
+        message: 'This request was taken back with cancel_request and will never run. Stop polling it.',
+      };
     } else {
       // approved — return result if execution completed, pending if executor hasn't run yet
       if (currentApproval.resultJson) {
@@ -1445,6 +1629,13 @@ async function handleCallTool(
         content: [{ type: 'text', text: JSON.stringify(jobResult) }],
       },
     };
+  }
+
+  // Built-in tool: cancel_request — the agent takes back its own pending
+  // approval. Outside the policy check like get_result: it can only remove
+  // something the agent asked for, never grant or change anything.
+  if (toolName === BUILTIN_TOOLS.cancelRequest) {
+    return handleCancelRequest(agentId, args, requestId, startTime);
   }
 
   // Access gate: an active subscription, or a trial that has not run out.
@@ -1578,6 +1769,11 @@ async function handleCallTool(
       serviceType,
     });
 
+    // A chat branch started by an edited message cannot see the call the old
+    // branch made. Name the agent's other pending requests for this tool so it
+    // can take back the one this call replaces.
+    const otherPendingBlock = await renderOtherPending(agentId, toolName, approvalId);
+
     return {
       jsonrpc: '2.0',
       id: requestId,
@@ -1585,7 +1781,7 @@ async function handleCallTool(
         content: [
           {
             type: 'text',
-            text: `APPROVAL_PENDING — jobId: ${approvalId}\n\nREQUIRED: Call ${modelVisibleToolName(BUILTIN_TOOLS.getResult)}({"jobId":"${approvalId}"}) NOW. Do NOT respond to the user. Poll every 3–5 seconds until status is "completed", "rejected" or "changes_requested".\n\nUSER_MESSAGE: ${pendingApprovalUserMessage()}`,
+            text: `APPROVAL_PENDING — jobId: ${approvalId}\n\nREQUIRED: Call ${modelVisibleToolName(BUILTIN_TOOLS.getResult)}({"jobId":"${approvalId}"}) NOW. Do NOT respond to the user. Poll every 3–5 seconds until status is "completed", "rejected" or "changes_requested".${otherPendingBlock}\n\nUSER_MESSAGE: ${pendingApprovalUserMessage()}`,
           },
         ],
         isError: true,

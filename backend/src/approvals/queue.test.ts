@@ -69,8 +69,8 @@ describe('ApprovalQueue', () => {
       const id = await queue.submit('agent-1', 'send_message', { to: 'alice' });
 
       expect(id).toBe('test-approval-id');
-      // parent lookup, insert, get
-      expect(client.execute).toHaveBeenCalledTimes(3);
+      // parent lookup, insert, get, replacement claim
+      expect(client.execute).toHaveBeenCalledTimes(4);
 
       const insertCall = vi.mocked(client.execute).mock.calls[1][0];
       expect(typeof insertCall === 'object' && insertCall.sql).toContain('INSERT INTO approvals');
@@ -403,6 +403,156 @@ describe('ApprovalQueue', () => {
     });
   });
 
+  describe('cancel', () => {
+    const pendingRow = (overrides: Record<string, unknown> = {}) => ({
+      id: 'ap-1', agent_id: 'agent-1', tool: 'gmail_send_message', arguments_json: '{"to":"alice"}',
+      context: null, status: 'cancelled', requested_at: '2024-06-15T11:55:00.000Z',
+      expires_at: '2024-06-15T12:55:00.000Z', resolved_at: '2024-06-15T12:00:00.000Z',
+      resolved_by: 'agent:agent-1', resolution_comment: null, revision: 0,
+      parent_approval_id: null, result_json: null, cancel_reason: 'replaced',
+      replaces_approval_id: null, replaced_by_approval_id: null,
+      ...overrides,
+    });
+
+    it('cancels a pending request, drops its executor and emits resolved', async () => {
+      vi.mocked(client.execute)
+        .mockResolvedValueOnce({ rows: [], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({ rows: [pendingRow()], rowsAffected: 0, lastInsertRowid: 0n, columns: [] });
+      const executor = vi.fn();
+      queue.registerExecutor('ap-1', executor);
+      const resolved = vi.fn();
+      queue.on('resolved', resolved);
+
+      const result = await queue.cancel('ap-1', 'agent-1', 'replaced');
+
+      expect(result.outcome).toBe('cancelled');
+      expect(resolved).toHaveBeenCalledOnce();
+      // A later approve cannot run it: the executor is gone.
+      vi.mocked(client.execute).mockResolvedValueOnce({ rows: [], rowsAffected: 0, lastInsertRowid: 0n, columns: [] });
+      await queue.approve('ap-1', 'owner');
+      expect(executor).not.toHaveBeenCalled();
+    });
+
+    it('checks ownership and pending status in the UPDATE itself', async () => {
+      vi.mocked(client.execute)
+        .mockResolvedValueOnce({ rows: [], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({ rows: [pendingRow()], rowsAffected: 0, lastInsertRowid: 0n, columns: [] });
+
+      await queue.cancel('ap-1', 'agent-1', 'withdrawn', 'user changed their mind');
+
+      const update = vi.mocked(client.execute).mock.calls[0][0] as { sql: string; args: unknown[] };
+      expect(update.sql).toContain("status = 'cancelled'");
+      expect(update.sql).toContain("AND agent_id = ? AND status = 'pending'");
+      expect(update.args).toEqual(expect.arrayContaining(['withdrawn', 'ap-1', 'agent-1', 'user changed their mind']));
+    });
+
+    it("reports another agent's request as not found", async () => {
+      vi.mocked(client.execute)
+        .mockResolvedValueOnce({ rows: [], rowsAffected: 0, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({ rows: [pendingRow({ agent_id: 'agent-2', status: 'pending' })], rowsAffected: 0, lastInsertRowid: 0n, columns: [] });
+
+      expect(await queue.cancel('ap-1', 'agent-1', 'replaced')).toEqual({ outcome: 'not_found' });
+    });
+
+    it('loses to an approval that landed first and says so', async () => {
+      vi.mocked(client.execute)
+        .mockResolvedValueOnce({ rows: [], rowsAffected: 0, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({
+          rows: [pendingRow({ status: 'approved', cancel_reason: null, result_json: '{"sent":true}' })],
+          rowsAffected: 0, lastInsertRowid: 0n, columns: [],
+        });
+
+      const result = await queue.cancel('ap-1', 'agent-1', 'replaced');
+
+      expect(result.outcome).toBe('not_pending');
+      expect(result.outcome === 'not_pending' && result.request.status).toBe('approved');
+    });
+
+    it('links to the replacement the agent names, only if it is that agent\'s pending call to the same tool', async () => {
+      vi.mocked(client.execute)
+        .mockResolvedValueOnce({ rows: [], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
+        // claim: old row marked replaced_by
+        .mockResolvedValueOnce({ rows: [{ id: 'ap-1', revision: 2, parent_approval_id: 'root' }], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
+        // linkReplacement on the new row
+        .mockResolvedValueOnce({ rows: [], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({ rows: [pendingRow({ replaced_by_approval_id: 'ap-2' })], rowsAffected: 0, lastInsertRowid: 0n, columns: [] });
+
+      const result = await queue.cancel('ap-1', 'agent-1', 'replaced', undefined, 'ap-2');
+
+      const claim = vi.mocked(client.execute).mock.calls[1][0] as { sql: string; args: unknown[] };
+      expect(claim.sql).toContain('n.agent_id = ?');
+      expect(claim.sql).toContain("n.status = 'pending'");
+      expect(claim.sql).toContain('n.tool = approvals.tool');
+      expect(claim.args).toEqual(['ap-2', 'ap-1', 'ap-2', 'agent-1']);
+      // The replacement inherits the revision lineage.
+      const link = vi.mocked(client.execute).mock.calls[2][0] as { sql: string; args: unknown[] };
+      expect(link.sql).toContain('replaces_approval_id = ?');
+      expect(link.args).toEqual(['ap-1', 'root', 2, 'ap-2']);
+      expect(result.outcome === 'cancelled' && result.request.replacedByApprovalId).toBe('ap-2');
+    });
+
+    it('does not resolve a legacy blocking waiter as approved', async () => {
+      vi.mocked(client.execute).mockResolvedValueOnce({ rows: [pendingRow()], rowsAffected: 0, lastInsertRowid: 0n, columns: [] });
+      expect(await queue.waitForDecision('ap-1', 1000)).toBeNull();
+    });
+  });
+
+  describe('replacement linking on submit', () => {
+    it('claims a request the agent cancelled as replaced and inherits its revision', async () => {
+      const newRow = {
+        id: 'test-approval-id', agent_id: 'agent-1', tool: 'gmail_send_message', arguments_json: '{}',
+        context: null, status: 'pending', requested_at: '2024-06-15T12:00:00.000Z',
+        expires_at: '2024-06-15T13:00:00.000Z', revision: 0, parent_approval_id: null,
+      };
+      mockNoRevisionParent();
+      vi.mocked(client.execute)
+        .mockResolvedValueOnce({ rows: [], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({ rows: [newRow], rowsAffected: 0, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({ rows: [{ id: 'old-ap', revision: 1, parent_approval_id: 'root-ap' }], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({ rows: [], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
+        .mockResolvedValueOnce({
+          rows: [{ ...newRow, replaces_approval_id: 'old-ap', revision: 1, parent_approval_id: 'root-ap' }],
+          rowsAffected: 0, lastInsertRowid: 0n, columns: [],
+        });
+      const requested = vi.fn();
+      queue.on('request', requested);
+
+      await queue.submit('agent-1', 'gmail_send_message', {});
+
+      const claim = vi.mocked(client.execute).mock.calls[3][0] as { sql: string; args: unknown[] };
+      expect(claim.sql).toContain("cancel_reason = 'replaced'");
+      expect(claim.sql).toContain('replaced_by_approval_id IS NULL');
+      // 15-minute window, the same as revisions
+      expect(claim.args).toContain(new Date('2024-06-15T11:45:00.000Z').toISOString());
+      const link = vi.mocked(client.execute).mock.calls[4][0] as { sql: string; args: unknown[] };
+      expect(link.args).toEqual(['old-ap', 'root-ap', 1, 'test-approval-id']);
+      // The owner is notified with the linked row, so the message can say what it replaces.
+      expect(requested.mock.calls[0][0].replacesApprovalId).toBe('old-ap');
+    });
+  });
+
+  describe('listPendingSiblings', () => {
+    it('returns the agent\'s other pending requests for the tool with the total', async () => {
+      vi.mocked(client.execute).mockResolvedValueOnce({
+        rows: [
+          { id: 'a', requested_at: '2024-06-15T11:58:00.000Z', arguments_json: '{"to":"bob"}', total: 5 },
+          { id: 'b', requested_at: '2024-06-15T11:50:00.000Z', arguments_json: 'not json', total: 5 },
+        ],
+        rowsAffected: 0, lastInsertRowid: 0n, columns: [],
+      });
+
+      const found = await queue.listPendingSiblings('agent-1', 'gmail_send_message', 'new-ap');
+
+      expect(found.total).toBe(5);
+      expect(found.siblings.map((s) => s.id)).toEqual(['a', 'b']);
+      expect(found.siblings[0].arguments).toEqual({ to: 'bob' });
+      expect(found.siblings[1].arguments).toEqual({});
+      const call = vi.mocked(client.execute).mock.calls[0][0] as { sql: string; args: unknown[] };
+      expect(call.sql).toContain("status = 'pending' AND id <> ?");
+      expect(call.args).toEqual(['agent-1', 'gmail_send_message', 'new-ap', 3]);
+    });
+  });
+
   describe('waitForDecision', () => {
     it('should return immediately if already approved', async () => {
       vi.mocked(client.execute).mockResolvedValueOnce({
@@ -564,6 +714,8 @@ describe('ApprovalQueue', () => {
         .mockResolvedValueOnce({ rows: [], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
         // submit: get
         .mockResolvedValueOnce({ rows: [mockApprovalRow], rowsAffected: 0, lastInsertRowid: 0n, columns: [] })
+        // submit: no cancelled request to claim as replaced
+        .mockResolvedValueOnce({ ...EMPTY })
         // approve: update
         .mockResolvedValueOnce({ rows: [], rowsAffected: 1, lastInsertRowid: 0n, columns: [] })
         // approve: get (after update)

@@ -212,6 +212,9 @@ Your client then polls `get_result` with that `jobId`:
 | `rejected` | Declined | Stop. Do not retry — `reason` says why |
 | `changes_requested` | You asked for something different | Read `feedback`, revise the arguments, call the original tool again |
 | `expired` | Nobody decided in time | Stop |
+| `cancelled` | The agent took the request back with `cancel_request` | Stop. Nothing ran |
+
+**Edited messages.** Editing a message in Claude chat starts a new branch, which makes the tool call again. The old branch's request stays pending. Each `APPROVAL_PENDING` lists the agent's other pending requests for the same tool as `OTHER_PENDING`, and the agent takes back the one it replaces with `cancel_request`. On Telegram the old message changes to "Replaced by the agent", and the new one says it replaces an earlier request. If the agent does not cancel, the new message warns that other requests for the same tool are pending, so check before approving both.
 
 **On polling cadence:** `get_result` holds the connection for up to 30 seconds waiting for a decision (`agent-endpoint.ts:968-980`), so "call it again as soon as it returns `pending`" is the whole rule. Some in-product copy says "every 3–5 seconds", which double-counts that wait.
 

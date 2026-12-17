@@ -22,6 +22,32 @@ const REVISION_LINK_WINDOW_MS = 15 * 60 * 1000;
 
 export type RequestChangesResult = 'ok' | 'not_pending' | 'cap_reached';
 
+/**
+ * Why an agent took back its own pending request. 'replaced' means a corrected
+ * call follows (or already exists); 'withdrawn' means nothing replaces it.
+ */
+export type CancelReason = 'replaced' | 'withdrawn';
+
+export type CancelResult =
+  | { outcome: 'cancelled'; request: ApprovalRequest }
+  /** Nothing to cancel: the request already reached another state. */
+  | { outcome: 'not_pending'; request: ApprovalRequest }
+  /** No such request, or it belongs to another agent. */
+  | { outcome: 'not_found' };
+
+/** One of the agent's other pending requests for the same tool. */
+export interface PendingSibling {
+  id: string;
+  requestedAt: Date;
+  arguments: Record<string, unknown>;
+}
+
+/**
+ * Window in which a fresh request claims one the same agent cancelled as
+ * 'replaced'. The same window as revisions, so there is one number to remember.
+ */
+const REPLACEMENT_LINK_WINDOW_MS = REVISION_LINK_WINDOW_MS;
+
 export interface ApprovalEvents {
   'request': [ApprovalRequest];
   'resolved': [ApprovalRequest];
@@ -81,7 +107,15 @@ export class ApprovalQueue extends EventEmitter<ApprovalEvents> {
       ],
     });
 
-    const request = await this.get(id);
+    let request = await this.get(id);
+
+    // If the agent cancelled an earlier call as 'replaced' just before making
+    // this one, this is that replacement: link the two. Done after the insert so
+    // the claim is a single atomic UPDATE on the old row.
+    if (request && await this.claimReplacedRequest(agentId, tool, id, now)) {
+      request = await this.get(id);
+    }
+
     if (request) {
       this.emit('request', request);
       getPostHog()?.capture({
@@ -92,6 +126,174 @@ export class ApprovalQueue extends EventEmitter<ApprovalEvents> {
     }
 
     return id;
+  }
+
+  /**
+   * Claim the most recent request this agent cancelled as 'replaced' for the
+   * same tool, inside the link window, that no newer request has claimed yet.
+   * The replacement inherits its revision lineage, so cancelling and
+   * resubmitting cannot reset MAX_REVISIONS.
+   */
+  private async claimReplacedRequest(
+    agentId: string,
+    tool: string,
+    newId: string,
+    now: Date
+  ): Promise<boolean> {
+    const since = new Date(now.getTime() - REPLACEMENT_LINK_WINDOW_MS).toISOString();
+
+    const claimed = await client.execute({
+      sql: `UPDATE approvals SET replaced_by_approval_id = ?
+            WHERE replaced_by_approval_id IS NULL
+              AND id = (
+                SELECT id FROM approvals
+                WHERE agent_id = ? AND tool = ? AND status = 'cancelled'
+                  AND cancel_reason = 'replaced' AND replaced_by_approval_id IS NULL
+                  AND resolved_at > ? AND id <> ?
+                ORDER BY resolved_at DESC LIMIT 1
+              )
+            RETURNING id, revision, parent_approval_id`,
+      args: [newId, agentId, tool, since, newId],
+    });
+
+    if (!claimed?.rows?.length) return false;
+    const old = claimed.rows[0] as { id: string; revision: number | null; parent_approval_id: string | null };
+    await this.linkReplacement(newId, old);
+    return true;
+  }
+
+  /**
+   * Mark `newId` as the replacement of `old`, carrying over the old request's
+   * place in a changes-requested chain unless the new one has its own.
+   */
+  private async linkReplacement(
+    newId: string,
+    old: { id: string; revision: number | null; parent_approval_id: string | null }
+  ): Promise<void> {
+    await client.execute({
+      sql: `UPDATE approvals
+            SET replaces_approval_id = ?,
+                parent_approval_id = COALESCE(parent_approval_id, ?),
+                revision = GREATEST(COALESCE(revision, 0), ?)
+            WHERE id = ?`,
+      args: [old.id, old.parent_approval_id ?? null, Number(old.revision ?? 0), newId],
+    });
+  }
+
+  /**
+   * An agent takes back one of its own pending requests.
+   *
+   * Conditional on status = 'pending' and on the agent owning the row, in the
+   * UPDATE itself: if the owner approves at the same moment, exactly one of the
+   * two wins. Needs no approval — it can only remove something the agent asked for.
+   *
+   * `replacedBy` names a request the agent already made to take this one's
+   * place (it must be the same agent's pending call to the same tool). Without
+   * it, a 'replaced' cancel is claimed by the agent's next call to the tool.
+   */
+  async cancel(
+    id: string,
+    agentId: string,
+    reason: CancelReason,
+    note?: string,
+    replacedBy?: string
+  ): Promise<CancelResult> {
+    const now = new Date();
+
+    const result = await client.execute({
+      sql: `UPDATE approvals SET status = 'cancelled', resolved_at = ?, resolved_by = ?,
+                   resolution_comment = ?, cancel_reason = ?
+            WHERE id = ? AND agent_id = ? AND status = 'pending'`,
+      args: [now.toISOString(), `agent:${agentId}`, note ?? null, reason, id, agentId],
+    });
+
+    if (result.rowsAffected === 0) {
+      const current = await this.get(id);
+      if (!current || current.agentId !== agentId) return { outcome: 'not_found' };
+      return { outcome: 'not_pending', request: current };
+    }
+
+    // The captured executor must never run now.
+    this.pendingExecutors.delete(id);
+
+    if (reason === 'replaced' && replacedBy && replacedBy !== id) {
+      await this.linkExistingReplacement(id, agentId, replacedBy);
+    }
+
+    const request = await this.get(id);
+    if (request) {
+      this.emit('resolved', request);
+      this.notifyWaiter(id, null);
+      getPostHog()?.capture({
+        distinctId: agentId,
+        event: 'approval_resolved',
+        properties: {
+          agentId,
+          tool: request.tool,
+          decision: 'cancelled',
+          cancelReason: reason,
+          waitTimeMs: now.getTime() - request.requestedAt.getTime(),
+        },
+      });
+      return { outcome: 'cancelled', request };
+    }
+    return { outcome: 'not_found' };
+  }
+
+  /**
+   * Link a cancelled request to the replacement the agent named. Only the same
+   * agent's pending call to the same tool qualifies, and only one not already
+   * linked: an agent cannot attach a request to someone else's.
+   */
+  private async linkExistingReplacement(oldId: string, agentId: string, newId: string): Promise<void> {
+    const claimed = await client.execute({
+      sql: `UPDATE approvals SET replaced_by_approval_id = ?
+            WHERE id = ? AND replaced_by_approval_id IS NULL
+              AND EXISTS (
+                SELECT 1 FROM approvals n
+                WHERE n.id = ? AND n.agent_id = ? AND n.status = 'pending'
+                  AND n.replaces_approval_id IS NULL
+                  AND n.tool = approvals.tool
+              )
+            RETURNING id, revision, parent_approval_id`,
+      args: [newId, oldId, newId, agentId],
+    });
+    if (!claimed?.rows?.length) return;
+    const old = claimed.rows[0] as { id: string; revision: number | null; parent_approval_id: string | null };
+    await this.linkReplacement(newId, old);
+  }
+
+  /**
+   * The agent's other pending requests for the same tool, newest first, and how
+   * many there are in all. Shown to the agent after a new call so a fresh chat
+   * branch can find the request an edited message left behind, and to the owner
+   * so two near-identical requests are never approved blind.
+   */
+  async listPendingSiblings(
+    agentId: string,
+    tool: string,
+    excludeId: string,
+    limit = 3
+  ): Promise<{ total: number; siblings: PendingSibling[] }> {
+    const result = await client.execute({
+      sql: `SELECT id, requested_at, arguments_json, COUNT(*) OVER () AS total
+            FROM approvals
+            WHERE agent_id = ? AND tool = ? AND status = 'pending' AND id <> ?
+            ORDER BY requested_at DESC
+            LIMIT ?`,
+      args: [agentId, tool, excludeId, limit],
+    });
+    const rows = (result?.rows ?? []) as Array<Record<string, unknown>>;
+    return {
+      total: rows.length ? Number(rows[0].total ?? rows.length) : 0,
+      siblings: rows.map((row) => {
+        let args: Record<string, unknown> = {};
+        try {
+          args = row.arguments_json ? JSON.parse(row.arguments_json as string) : {};
+        } catch { /* display only */ }
+        return { id: row.id as string, requestedAt: new Date(row.requested_at as string), arguments: args };
+      }),
+    };
   }
 
   /**
@@ -304,6 +506,10 @@ export class ApprovalQueue extends EventEmitter<ApprovalEvents> {
       };
     }
 
+    if (request.status === 'cancelled') {
+      return null;
+    }
+
     // changes_requested is also "not approved" for the legacy blocking caller —
     // it has no way to resubmit, so the feedback is surfaced as the comment.
     if (request.status === 'rejected' || request.status === 'changes_requested') {
@@ -464,6 +670,9 @@ export class ApprovalQueue extends EventEmitter<ApprovalEvents> {
       resultJson: row.result_json as string | undefined,
       parentApprovalId: row.parent_approval_id as string | undefined,
       revision: Number(row.revision ?? 0),
+      cancelReason: (row.cancel_reason as 'replaced' | 'withdrawn' | null) ?? undefined,
+      replacesApprovalId: (row.replaces_approval_id as string | null) ?? undefined,
+      replacedByApprovalId: (row.replaced_by_approval_id as string | null) ?? undefined,
     };
   }
 }

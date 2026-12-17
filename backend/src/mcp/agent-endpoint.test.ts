@@ -223,6 +223,8 @@ vi.mock('../approvals/queue.js', () => ({
     get: vi.fn().mockResolvedValue(null),
     getLatestDeferred: vi.fn().mockResolvedValue(null),
     submitReauth: vi.fn().mockResolvedValue({ id: 'reauth-1', isNew: true, emailThrottled: false }),
+    cancel: vi.fn().mockResolvedValue({ outcome: 'not_found' }),
+    listPendingSiblings: vi.fn().mockResolvedValue({ total: 0, siblings: [] }),
   },
 }));
 
@@ -739,6 +741,173 @@ describe('get_result tool', () => {
     // sending the user to /approvals would ask them to redo what they just did.
     expect(content.message).toMatch(/still running/i);
     expect(content.message).not.toContain('/approvals');
+  });
+});
+
+describe('cancel_request tool', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(approvalQueue.listPendingSiblings).mockResolvedValue({ total: 0, siblings: [] });
+  });
+
+  const call = (args: Record<string, unknown>) =>
+    handleMCPRequest('agent-1', {
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'cancel_request', arguments: args },
+    });
+  const body = (res: Awaited<ReturnType<typeof call>>) =>
+    JSON.parse((res.result as { content: Array<{ text: string }> }).content[0].text);
+  const approval = (overrides: Record<string, unknown>) => ({
+    id: 'job-1', agentId: 'agent-1', tool: 'gmail_send_message', arguments: {},
+    status: 'pending', revision: 0, requestedAt: new Date(), expiresAt: new Date(Date.now() + 3600_000),
+    ...overrides,
+  }) as any;
+
+  it('appears in tools/list for any agent', async () => {
+    const response = await handleMCPRequest('agent-1', { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const tools = (response.result as { tools: Array<{ name: string; description: string }> }).tools;
+    const cancel = tools.find((t) => t.name === 'cancel_request');
+    expect(cancel).toBeDefined();
+    expect(cancel!.description).toMatch(/cancel first, then make the corrected call/i);
+  });
+
+  it('cancels as the calling agent, defaulting the reason to replaced', async () => {
+    vi.mocked(approvalQueue.cancel).mockResolvedValueOnce({
+      outcome: 'cancelled', request: approval({ status: 'cancelled', cancelReason: 'replaced' }),
+    });
+
+    const res = await call({ jobId: 'job-1', note: 'user changed the recipient' });
+
+    expect(approvalQueue.cancel).toHaveBeenCalledWith('job-1', 'agent-1', 'replaced', 'user changed the recipient', undefined);
+    expect(body(res)).toMatchObject({ status: 'cancelled', jobId: 'job-1', reason: 'replaced' });
+    expect(body(res).message).toMatch(/now make the corrected call/i);
+  });
+
+  it('passes replacedBy through and reports the link', async () => {
+    vi.mocked(approvalQueue.cancel).mockResolvedValueOnce({
+      outcome: 'cancelled',
+      request: approval({ status: 'cancelled', cancelReason: 'replaced', replacedByApprovalId: 'job-2' }),
+    });
+
+    const res = await call({ jobId: 'job-1', reason: 'replaced', replacedBy: 'job-2' });
+
+    expect(approvalQueue.cancel).toHaveBeenCalledWith('job-1', 'agent-1', 'replaced', undefined, 'job-2');
+    expect(body(res).replacedBy).toBe('job-2');
+  });
+
+  it('tells the agent not to resend when the original already ran', async () => {
+    vi.mocked(approvalQueue.cancel).mockResolvedValueOnce({
+      outcome: 'not_pending', request: approval({ status: 'approved', resultJson: '{"id":"msg-1"}' }),
+    });
+
+    const content = body(await call({ jobId: 'job-1' }));
+
+    expect(content.status).toBe('already_executed');
+    expect(content.result).toEqual({ id: 'msg-1' });
+    expect(content.instruction).toMatch(/do not make the call again/i);
+  });
+
+  it('reports a call that is approved and still running as executing', async () => {
+    vi.mocked(approvalQueue.cancel).mockResolvedValueOnce({
+      outcome: 'not_pending', request: approval({ status: 'approved' }),
+    });
+
+    expect(body(await call({ jobId: 'job-1' })).status).toBe('executing');
+  });
+
+  it('reports other terminal states as nothing to cancel', async () => {
+    vi.mocked(approvalQueue.cancel).mockResolvedValueOnce({
+      outcome: 'not_pending', request: approval({ status: 'rejected' }),
+    });
+
+    expect(body(await call({ jobId: 'job-1' })).status).toBe('rejected');
+  });
+
+  it("answers another agent's job exactly like a missing one", async () => {
+    vi.mocked(approvalQueue.cancel).mockResolvedValueOnce({ outcome: 'not_found' });
+
+    const res = await call({ jobId: 'job-9' });
+
+    expect(res.error?.code).toBe(MCP_ERROR_CODES.INVALID_PARAMS);
+    expect(res.error?.message).toBe('Job not found: job-9');
+  });
+
+  it('rejects a missing jobId or an unknown reason without touching the queue', async () => {
+    expect((await call({})).error?.message).toMatch(/jobId is required/);
+    expect((await call({ jobId: 'job-1', reason: 'oops' })).error?.message).toMatch(/reason must be/);
+    expect(approvalQueue.cancel).not.toHaveBeenCalled();
+  });
+
+  it('get_result reports a cancelled job as terminal', async () => {
+    vi.mocked(approvalQueue.get).mockResolvedValueOnce(
+      approval({ status: 'cancelled', cancelReason: 'replaced', replacedByApprovalId: 'job-2' })
+    );
+
+    const res = await handleMCPRequest('agent-1', {
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'get_result', arguments: { jobId: 'job-1' } },
+    });
+
+    const content = JSON.parse((res.result as { content: Array<{ text: string }> }).content[0].text);
+    expect(content).toMatchObject({ status: 'cancelled', reason: 'replaced', replacedBy: 'job-2' });
+    expect(content.message).toMatch(/stop polling/i);
+  });
+});
+
+describe('OTHER_PENDING on a new approval', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(client.execute).mockResolvedValue({
+      rows: [{ id: 'dep-1', mcp_server_name: 'helm', has_onboarded: true }],
+    } as any);
+  });
+
+  const draft = () => handleMCPRequest('agent-1', {
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'gmail_create_draft', arguments: { to: 'test@example.com', subject: 'Hello', body: 'World' } },
+  });
+  const textOf = (res: Awaited<ReturnType<typeof draft>>) =>
+    (res.result as { content: Array<{ text: string }> }).content[0].text;
+
+  it('is absent when the agent has no other pending request for the tool', async () => {
+    vi.mocked(approvalQueue.listPendingSiblings).mockResolvedValueOnce({ total: 0, siblings: [] });
+
+    expect(textOf(await draft())).not.toContain('OTHER_PENDING');
+  });
+
+  it('names the earlier requests and the exact cancel call', async () => {
+    vi.mocked(approvalQueue.listPendingSiblings).mockResolvedValueOnce({
+      total: 4,
+      siblings: [
+        { id: 'old-1', requestedAt: new Date(Date.now() - 4 * 60_000), arguments: { to: 'dana@example.com', subject: 'Q3' } },
+        { id: 'old-2', requestedAt: new Date(), arguments: { body: 'x'.repeat(500) } },
+      ],
+    });
+
+    const text = textOf(await draft());
+
+    expect(approvalQueue.listPendingSiblings).toHaveBeenCalledWith('agent-1', 'gmail_create_draft', 'approval-123');
+    expect(text).toContain('OTHER_PENDING: 4 earlier requests for gmail_create_draft');
+    expect(text).toContain('jobId old-1 (4 min ago)');
+    expect(text).toContain('…and 2 more');
+    expect(text).toContain('cancel_request({"jobId":"old-1","reason":"replaced","replacedBy":"approval-123"})');
+    expect(text).toMatch(/already_executed/);
+    // Long arguments are cut short.
+    const line = text.split('\n').find((l) => l.includes('jobId old-2'))!;
+    expect(line.length).toBeLessThan(200);
+    // The user-facing line stays last.
+    expect(text.trim().split('\n').pop()).toMatch(/^USER_MESSAGE:/);
+  });
+
+  it('still returns APPROVAL_PENDING if the sibling lookup fails', async () => {
+    vi.mocked(approvalQueue.listPendingSiblings).mockRejectedValueOnce(new Error('db down'));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const text = textOf(await draft());
+
+    expect(text).toContain('APPROVAL_PENDING');
+    expect(text).not.toContain('OTHER_PENDING');
+    err.mockRestore();
   });
 });
 

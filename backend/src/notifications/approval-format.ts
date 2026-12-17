@@ -253,6 +253,33 @@ export function withCorrectionAffordance<T extends { text: string; keyboard: Arr
   };
 }
 
+/**
+ * Lead the approval with what the owner needs before deciding: that this
+ * request replaces one the agent took back, or that the agent has other
+ * requests for the same tool still pending (so two near-identical requests are
+ * never approved blind). Plain text with no Markdown or HTML specials, so it is
+ * safe in front of either parse mode; the tool name is left out for that reason.
+ */
+export function withReplacementNotice<T extends { text: string }>(
+  approval: ApprovalRequest,
+  formatted: T,
+  otherPending: number
+): T {
+  const lines: string[] = [];
+  if (approval.replacesApprovalId) {
+    lines.push('↪️ Replaces an earlier request the agent took back');
+  }
+  if (otherPending > 0) {
+    lines.push(
+      otherPending === 1
+        ? '⚠️ 1 other pending request from this agent for the same tool'
+        : `⚠️ ${otherPending} other pending requests from this agent for the same tool`
+    );
+  }
+  if (lines.length === 0) return formatted;
+  return { ...formatted, text: `${lines.join('\n')}\n${formatted.text}` };
+}
+
 function expiresLine(approval: ApprovalRequest): string {
   const expiresIn = Math.round((approval.expiresAt.getTime() - Date.now()) / 60000);
   return `Expires in ~${expiresIn} min`;

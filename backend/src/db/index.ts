@@ -545,6 +545,18 @@ export async function initializeDatabase() {
     CREATE INDEX IF NOT EXISTS idx_approvals_parent ON approvals(parent_approval_id)
   `;
 
+  // Agent-side cancel/replace: an agent takes back its own pending request,
+  // usually because the user edited their message and a corrected call follows.
+  // Nullable, no defaults: existing rows were never cancelled.
+  await sql`
+    DO $$ BEGIN
+      ALTER TABLE approvals ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+      ALTER TABLE approvals ADD COLUMN IF NOT EXISTS replaces_approval_id TEXT;
+      ALTER TABLE approvals ADD COLUMN IF NOT EXISTS replaced_by_approval_id TEXT;
+    EXCEPTION WHEN duplicate_column THEN NULL;
+    END $$
+  `;
+
   // NOTE: deployed_agents migrations were dropped (Task 9)
 
   // Add path_rules column for Drive path-based permissions

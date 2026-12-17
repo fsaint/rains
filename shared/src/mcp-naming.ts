@@ -17,6 +17,7 @@ export const MCP_SERVER_NAME = 'helm';
  */
 export const BUILTIN_TOOLS = {
   getResult: 'get_result',
+  cancelRequest: 'cancel_request',
   whoami: 'whoami',
 } as const;
 

@@ -27,6 +27,7 @@ import {
   formatDraftSendApprovalMessage,
   formatEmailApprovalMessage,
   withCorrectionAffordance,
+  withReplacementNotice,
   DRAFT_SEND_TOOLS,
   DRAFT_DELETE_TOOLS,
   DRAFT_DELETE_PREVIEW_LIMIT,
@@ -187,7 +188,23 @@ export class TelegramNotifier {
     // Tools with no formatter of their own: look up what their ids name.
     // null for a tool with no builder, which then gets the generic message.
     const preview = await resolveApprovalPreview(approval);
-    return this.formatApprovalMessage(approval, magicLinkUrl, adminTarget, draftSummary, threadSummary, draftDeletes, replySummary, calendarEvent, preview);
+    const formatted = this.formatApprovalMessage(approval, magicLinkUrl, adminTarget, draftSummary, threadSummary, draftDeletes, replySummary, calendarEvent, preview);
+
+    // reauth and telegram_group are not agent tool calls; nothing replaces them.
+    if (approval.tool === 'reauth' || approval.tool === 'telegram_group') return formatted;
+    const otherPending = await this.countOtherPending(approval);
+    return withReplacementNotice(approval, formatted, otherPending);
+  }
+
+  /** How many other requests for the same tool this agent has pending. */
+  private async countOtherPending(approval: ApprovalRequest): Promise<number> {
+    try {
+      const { approvalQueue } = await import('../approvals/queue.js');
+      const { total } = await approvalQueue.listPendingSiblings(approval.agentId, approval.tool, approval.id, 1);
+      return total;
+    } catch {
+      return 0;
+    }
   }
 
   async notifyApprovalRequest(approval: ApprovalRequest): Promise<void> {
@@ -479,7 +496,11 @@ export class TelegramNotifier {
           { parse_mode: 'Markdown' }
         );
       }
-      await this.answerCallbackQuery(callbackId, { text: 'Already handled.' });
+      await this.answerCallbackQuery(callbackId, {
+        text: currentApproval?.status === 'cancelled'
+          ? 'The agent withdrew this request. Nothing ran.'
+          : 'Already handled.',
+      });
       return;
     }
 
@@ -894,6 +915,14 @@ export class TelegramNotifier {
         ? `: ${escapeMarkdown(approval.resolutionComment)}`
         : '';
       return `❌ *Denied* by ${escapeMarkdown(approval.resolvedBy ?? 'unknown')} at ${time}${reason}`;
+    } else if (approval.status === 'cancelled') {
+      // resolutionComment here is the agent's optional note: model-written text.
+      const note = approval.resolutionComment
+        ? `: ${escapeMarkdown(approval.resolutionComment)}`
+        : '';
+      return approval.cancelReason === 'replaced'
+        ? `↪️ *Replaced by the agent* with a newer request at ${time}${note}\n\nNothing ran. Look for the newer request below.`
+        : `✖️ *Withdrawn by the agent* at ${time}${note}\n\nNothing ran.`;
     } else if (approval.status === 'changes_requested') {
       // resolutionComment here is free text the user typed into Telegram.
       const feedback = approval.resolutionComment

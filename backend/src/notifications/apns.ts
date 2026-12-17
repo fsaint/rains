@@ -255,7 +255,11 @@ export class APNsService {
     const payload: APNsPayload = {
       aps: {
         alert: {
-          title: `Request ${approval.status === 'approved' ? 'Approved' : 'Rejected'}`,
+          title: approval.status === 'approved'
+            ? 'Request Approved'
+            : approval.status === 'cancelled'
+            ? 'Request Withdrawn by Agent'
+            : 'Request Rejected',
           body: `${approval.tool} - ${approval.status}`,
         },
         badge: await this.getPendingCount(ownerId),

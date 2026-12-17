@@ -116,7 +116,7 @@ export interface CredentialHealth {
 // Approval Types
 // ============================================================================
 
-export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'changes_requested';
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'changes_requested' | 'cancelled';
 
 export interface ApprovalRequest {
   id: string;
@@ -141,6 +141,12 @@ export interface ApprovalRequest {
   parentApprovalId?: string;
   /** 0 for an original request; n for the nth revision of it */
   revision: number;
+  /** Set when status is 'cancelled': the agent took the request back */
+  cancelReason?: 'replaced' | 'withdrawn';
+  /** The pending request this one replaced (the agent cancelled it as 'replaced') */
+  replacesApprovalId?: string;
+  /** Set on a cancelled request: the request that took its place */
+  replacedByApprovalId?: string;
 }
 
 export interface ApprovalDecision {
@@ -149,15 +155,17 @@ export interface ApprovalDecision {
   comment?: string;
 }
 
-export type DeferredJobStatus = 'pending' | 'completed' | 'rejected' | 'expired' | 'changes_requested';
+export type DeferredJobStatus = 'pending' | 'completed' | 'rejected' | 'expired' | 'changes_requested' | 'cancelled';
 
 export interface DeferredJobResult {
   status: DeferredJobStatus;
   jobId: string;
   /** Present when status === 'completed' */
   result?: unknown;
-  /** Present when status === 'rejected' */
+  /** Present when status === 'rejected'; when 'cancelled', 'replaced' or 'withdrawn' */
   reason?: string;
+  /** Present when status === 'cancelled' and a newer request took its place */
+  replacedBy?: string;
   /** Present when status === 'pending' — user-facing guidance to relay to the end user */
   message?: string;
   /** Present when status === 'changes_requested' — the human's free-text correction */

@@ -133,7 +133,8 @@ snapshot) and then does one of two things:
 
 ## Built-in tools and the approval layer
 
-Beyond the service tools, the endpoint always injects `get_result` and `whoami`. `whoami`
+Beyond the service tools, the endpoint always injects `get_result`, `cancel_request` and
+`whoami`. `whoami`
 takes no arguments and returns the calling agent's `{ agentId, name }` — an agent has no
 other way to learn its own id, which memory scopes, `helm-admin`, and skill assignment all
 take as an argument. It is read-only and bypasses the policy layer, since the request is
@@ -143,6 +144,20 @@ A `tools/call` on a tool marked `require_approval` does **not** block. It return
 immediately with `isError: true` and an `APPROVAL_PENDING` body naming a jobId; the executor
 closure is parked in memory, and the caller polls `get_result`, which long-polls up to 30s per
 call. The in-memory executor map is why `fly.toml` pins `max_machines_running = 1`.
+
+`cancel_request` lets an agent take back one of its **own** pending approvals: status
+`cancelled`, with `cancel_reason` `replaced` or `withdrawn`. It bypasses the policy layer like
+`get_result`, because it can only remove something the agent asked for. Ownership and
+`status = 'pending'` are checked in the UPDATE itself, so a cancel and the owner's Approve
+cannot both win. The executor is dropped. If the approval won, the agent gets
+`already_executed` (with the result) or `executing` and is told not to resend. This exists for
+edited messages in Claude chat: the new branch cannot see the old call, so every
+`APPROVAL_PENDING` also lists the agent's other pending requests for the same tool as
+`OTHER_PENDING`, with the exact cancel call to make. A `replaced` cancel is linked to its
+replacement, either through `replacedBy` or by the agent's next call to that tool within 15
+minutes (`replaces_approval_id` / `replaced_by_approval_id`). The replacement keeps the old
+request's revision count, so cancelling cannot reset `MAX_REVISIONS`. Design:
+`docs/superpowers/specs/2026-12-17-approval-cancel-replace-design.md`.
 
 Every agent is an external MCP client (`shared/src/mcp-naming.ts`) — Claude, Claude Code,
 Cowork, or any other client. Those clients namespace tools with a prefix of their own that

@@ -11,7 +11,7 @@ vi.mock('../db/index.js', () => ({
 }));
 
 import { formatCalendarApprovalMessage, formatEmailApprovalMessage } from './telegram.js';
-import { escapeMarkdown, withCorrectionAffordance, formatBatchScope, formatAdminApprovalMessage, formatSkillApprovalMessage, formatDraftSendApprovalMessage, formatDraftDeleteApprovalMessage, DRAFT_DELETE_TOOLS, type DraftSendSummary } from './approval-format.js';
+import { escapeMarkdown, withCorrectionAffordance, withReplacementNotice, formatBatchScope, formatAdminApprovalMessage, formatSkillApprovalMessage, formatDraftSendApprovalMessage, formatDraftDeleteApprovalMessage, DRAFT_DELETE_TOOLS, type DraftSendSummary } from './approval-format.js';
 import { MAX_REVISIONS } from '../approvals/queue.js';
 import type { ApprovalRequest } from '@reins/shared';
 
@@ -1097,5 +1097,49 @@ describe('generic approval message', () => {
     // Only the tags the formatter writes itself.
     const tags = out.text.match(/<\/?[a-z]+>/g) ?? [];
     expect(new Set(tags)).toEqual(new Set(['<b>', '</b>', '<code>', '</code>']));
+  });
+});
+
+describe('withReplacementNotice', () => {
+  const base = () => ({ text: '<b>Approval Required</b>', keyboard: [] });
+
+  it('leaves an ordinary request alone', () => {
+    expect(withReplacementNotice(makeApproval({}), base(), 0).text).toBe('<b>Approval Required</b>');
+  });
+
+  it('says the request replaces one the agent took back', () => {
+    const out = withReplacementNotice(makeApproval({ replacesApprovalId: 'old' }), base(), 0);
+    expect(out.text.split('\n')[0]).toMatch(/Replaces an earlier request/);
+  });
+
+  it('warns about other pending requests for the same tool', () => {
+    expect(withReplacementNotice(makeApproval({}), base(), 1).text).toMatch(/^⚠️ 1 other pending request from this agent/);
+    expect(withReplacementNotice(makeApproval({}), base(), 3).text).toMatch(/^⚠️ 3 other pending requests/);
+  });
+
+  it('adds nothing that Markdown or HTML would parse', () => {
+    const out = withReplacementNotice(makeApproval({ replacesApprovalId: 'old', tool: 'outlook_mail_move_message' }), base(), 2);
+    const notice = out.text.split('<b>')[0];
+    expect(notice).not.toMatch(/[_*`\[<>&]/);
+  });
+});
+
+describe('resolved message for a cancelled request', () => {
+  it('says the agent replaced it and nothing ran', async () => {
+    const { telegramNotifier } = await import('./telegram.js');
+    const text = (telegramNotifier as any).formatResolvedMessage(
+      makeApproval({ status: 'cancelled', cancelReason: 'replaced', resolvedAt: new Date() })
+    );
+    expect(text).toMatch(/Replaced by the agent/);
+    expect(text).toMatch(/Nothing ran/);
+  });
+
+  it('says the agent withdrew it, with its note escaped', async () => {
+    const { telegramNotifier } = await import('./telegram.js');
+    const text = (telegramNotifier as any).formatResolvedMessage(
+      makeApproval({ status: 'cancelled', cancelReason: 'withdrawn', resolvedAt: new Date(), resolutionComment: 'user_said *stop*' })
+    );
+    expect(text).toMatch(/Withdrawn by the agent/);
+    expect(text).toContain(escapeMarkdown('user_said *stop*'));
   });
 });

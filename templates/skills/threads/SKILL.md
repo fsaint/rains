@@ -3,7 +3,7 @@ name: Threads
 description: Use when the user asks you to pick up, continue, work on, or release a thread, or when a recurring topic with a goal and a deadline deserves one. Explains how to propose, hold, work and close a thread.
 requires: [memory, threads]
 autoAssign: false
-version: 1.1.0
+version: 1.2.0
 ---
 
 <!--
@@ -56,6 +56,12 @@ not a failure: nothing has happened yet. Follow its instructions:
 - Tell the user the request is waiting for their approval, then report the outcome. On
   `rejected` or `changes_requested`, say so and do not retry unchanged.
 - Never call the locked tool again while it is pending. A second call raises a second approval.
+- If the user edits or corrects what they asked for while it is pending, take the old request
+  back first with `{{tool:cancel_request}}` (`reason: "replaced"`), then make the corrected call.
+  If the answer is `already_executed`, the original already ran: do not call again, tell the user.
+- If `APPROVAL_PENDING` lists `OTHER_PENDING` requests that this call replaces (for example
+  after an edited message), cancel those with the `{{tool:cancel_request}}` call it shows. If
+  every request is intended, leave them. A `get_result` of `cancelled` is final: stop polling.
 
 ## 1. When to propose a thread
 

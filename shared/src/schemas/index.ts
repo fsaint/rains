@@ -113,7 +113,7 @@ export const CredentialHealthSchema = z.object({
 // Approval Schemas
 // ============================================================================
 
-export const ApprovalStatusSchema = z.enum(['pending', 'approved', 'rejected', 'expired', 'changes_requested']);
+export const ApprovalStatusSchema = z.enum(['pending', 'approved', 'rejected', 'expired', 'changes_requested', 'cancelled']);
 
 export const ApprovalRequestSchema = z.object({
   id: z.string().uuid(),
@@ -129,6 +129,9 @@ export const ApprovalRequestSchema = z.object({
   resolutionComment: z.string().optional(),
   parentApprovalId: z.string().optional(),
   revision: z.number().int().min(0).default(0),
+  cancelReason: z.enum(['replaced', 'withdrawn']).optional(),
+  replacesApprovalId: z.string().optional(),
+  replacedByApprovalId: z.string().optional(),
 });
 
 export const ApprovalDecisionSchema = z.object({

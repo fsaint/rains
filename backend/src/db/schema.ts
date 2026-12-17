@@ -99,6 +99,9 @@ export const approvals = pgTable('approvals', {
   resultJson: text('result_json'),      // stored after executor runs
   parentApprovalId: text('parent_approval_id'), // the approval this revision supersedes
   revision: integer('revision').default(0),     // 0 = original, n = nth revision
+  cancelReason: text('cancel_reason'),          // 'replaced' | 'withdrawn' when the agent cancelled it
+  replacesApprovalId: text('replaces_approval_id'),         // the request this one replaced
+  replacedByApprovalId: text('replaced_by_approval_id'),    // set on the cancelled request
 });
 
 // Telegram link codes — one-time codes for linking a Telegram chat to a Reins user
