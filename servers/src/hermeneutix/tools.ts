@@ -20,7 +20,7 @@ import {
   handleRemoveFromProject,
   handleUpdateProfile,
   handleSetCoachingNotes,
-  pinnedProject,
+  pinnedProjects,
 } from './handlers.js';
 
 export const listProjectsTool: ToolDefinition = {
@@ -242,7 +242,7 @@ export const listProjectSessionsTool: ToolDefinition = {
   },
   handler: async (args, context) => {
     if (args.instance_id) return handleListInstanceSessions(args, context);
-    if (args.project_id || pinnedProject(context)) return handleListProjectSessions(args, context);
+    if (args.project_id || pinnedProjects(context)) return handleListProjectSessions(args, context);
     return { success: false, error: 'Either project_id or instance_id is required' };
   },
 };

@@ -168,6 +168,9 @@ export function mcpServerKey(agentName: string): string {
 /** Hermeneutix project list — also the endpoint an API token is validated against. */
 const HERMENEUTIX_PROJECTS_URL = 'https://hermeneutix.btv.pw/api/mobile/projects/';
 
+/** Upper bound on projects one Hermeneutix instance may be pinned to. */
+const MAX_HERMENEUTIX_PINNED_PROJECTS = 50;
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -188,6 +191,31 @@ function validateInstanceConfig(serviceType: string, config: unknown): string | 
   if (!isPlainObject(config)) return 'config must be an object or null';
 
   if (serviceType === 'hermeneutix') {
+    // New shape: { projects: [{ id, name? }, ...] }. The legacy single pin
+    // { projectId, projectName? } is still accepted for older clients.
+    if ('projects' in config) {
+      const unknown = Object.keys(config).filter((k) => k !== 'projects');
+      if (unknown.length > 0) return `config has unsupported keys for hermeneutix: ${unknown.join(', ')}`;
+      const projects = config.projects;
+      if (!Array.isArray(projects) || projects.length === 0) {
+        return 'config.projects must be a non-empty array (use config: null for all projects)';
+      }
+      if (projects.length > MAX_HERMENEUTIX_PINNED_PROJECTS) {
+        return `config.projects may list at most ${MAX_HERMENEUTIX_PINNED_PROJECTS} projects`;
+      }
+      const seen = new Set<string>();
+      for (const [i, p] of projects.entries()) {
+        if (!isPlainObject(p)) return `config.projects[${i}] must be an object`;
+        const extra = Object.keys(p).filter((k) => k !== 'id' && k !== 'name');
+        if (extra.length > 0) return `config.projects[${i}] has unsupported keys: ${extra.join(', ')}`;
+        if (typeof p.id !== 'string' || !UUID_RE.test(p.id)) return `config.projects[${i}].id must be a project UUID`;
+        if (p.name !== undefined && typeof p.name !== 'string') return `config.projects[${i}].name must be a string`;
+        const key = p.id.toLowerCase();
+        if (seen.has(key)) return `config.projects lists ${p.id} twice`;
+        seen.add(key);
+      }
+      return null;
+    }
     const allowed = ['projectId', 'projectName'];
     const unknown = Object.keys(config).filter((k) => !allowed.includes(k));
     if (unknown.length > 0) return `config has unsupported keys for hermeneutix: ${unknown.join(', ')}`;

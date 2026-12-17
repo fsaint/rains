@@ -11,7 +11,7 @@
 
 import { nanoid } from 'nanoid';
 import { client } from '../db/index.js';
-import { getInstanceConfig } from './permissions.js';
+import { getInstanceConfig, hermeneutixPinnedProjects } from './permissions.js';
 
 export type WatcherKind = 'gmail_thread' | 'gmail_query' | 'gmail_sender' | 'hx_project' | 'hx_meeting';
 
@@ -79,7 +79,7 @@ export async function checkWatcherAccess(
   const toolName = isGmail ? GMAIL_READ_TOOL : HX_READ_TOOL;
 
   // With no account this resolves the default instance. An agent with several
-  // hermeneutix instances can only watch the default one's pinned project.
+  // hermeneutix instances can only watch the default one's pinned projects.
   const policy = await resolveToolPolicy(agentId, serviceType, toolName, account ? { account } : {});
   if ('error' in policy) {
     return refuse(
@@ -98,16 +98,16 @@ export async function checkWatcherAccess(
 
   if (isGmail) return { ok: true };
 
-  // Hermeneutix: the watcher is bounded by the instance's pinned project.
+  // Hermeneutix: the watcher is bounded by the instance's pinned projects.
   const config = policy.policyInstance ? (await getInstanceConfig(policy.policyInstance.id))?.config : null;
-  const pinned = config?.projectId;
-  if (typeof pinned !== 'string' || !pinned) {
+  const pinned = hermeneutixPinnedProjects(config);
+  if (!pinned || pinned.length === 0) {
     return refuse('this agent has no Hermeneutix project pinned, so it cannot watch one.');
   }
   // A meeting id cannot be checked against the pin here; the sweep's tool
   // call fails closed when the meeting is outside it.
-  if (w.kind === 'hx_project' && w.value !== pinned) {
-    return refuse(`this agent can only watch its pinned Hermeneutix project, not ${w.value}.`);
+  if (w.kind === 'hx_project' && !pinned.some((p) => p.id === w.value)) {
+    return refuse(`this agent can only watch its pinned Hermeneutix projects, not ${w.value}.`);
   }
   return { ok: true };
 }

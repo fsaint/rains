@@ -20,13 +20,13 @@
 import { db } from '../db/index.js';
 import { agents, agentServiceInstances } from '../db/schema.js';
 import { eq, and } from 'drizzle-orm';
-import { parseInstanceConfig, getDrivePathConfig, type DrivePathConfig } from './permissions.js';
+import { parseInstanceConfig, getDrivePathConfig, hermeneutixPinnedProjects, type DrivePathConfig } from './permissions.js';
 import { getAgentScopeGrants } from './memory-scopes.js';
 
 export interface AgentLimits {
   /** Present only when the agent's memory grants are restricted. */
   memory?: { scopes: Array<{ slug: string; name: string; isDefault: boolean }> };
-  /** One entry per enabled Hermeneutix instance pinned to a project. */
+  /** One entry per project the agent's enabled Hermeneutix instances are pinned to. */
   hermeneutix?: Array<{ projectId: string; projectName?: string }>;
   /** Present when the Drive default is not write, or any folder rule exists. */
   drive?: DrivePathConfig;
@@ -57,11 +57,12 @@ export async function getAgentLimits(agentId: string): Promise<AgentLimits | nul
   const pins: NonNullable<AgentLimits['hermeneutix']> = [];
   for (const inst of instances) {
     if (inst.serviceType !== 'hermeneutix' || !inst.enabled) continue;
-    const config = parseInstanceConfig(inst.config);
-    const projectId = config?.projectId;
-    if (typeof projectId !== 'string' || projectId === '') continue;
-    const projectName = config?.projectName;
-    pins.push(typeof projectName === 'string' && projectName !== '' ? { projectId, projectName } : { projectId });
+    const pinned = hermeneutixPinnedProjects(parseInstanceConfig(inst.config));
+    if (!pinned) continue;
+    for (const p of pinned) {
+      if (pins.some((x) => x.projectId === p.id)) continue;
+      pins.push(p.name ? { projectId: p.id, projectName: p.name } : { projectId: p.id });
+    }
   }
   if (pins.length > 0) limits.hermeneutix = pins;
 
@@ -103,7 +104,10 @@ export function renderAgentLimits(limits: AgentLimits): string {
   if (limits.hermeneutix && limits.hermeneutix.length > 0) {
     const noun = limits.hermeneutix.length === 1 ? 'project' : 'projects';
     const list = limits.hermeneutix.map((p) => projectLabel(p, true)).join(', ');
-    lines.push(`- Hermeneutix: limited to ${noun} ${list}; project_id is filled in for you.`);
+    lines.push(
+      `- Hermeneutix: limited to ${noun} ${list}; ` +
+        (limits.hermeneutix.length === 1 ? 'project_id is filled in for you.' : 'pass one of them as project_id.')
+    );
   }
   if (limits.drive) {
     const rules = limits.drive.rules.map((r) => `${ruleLabel(r)}: ${r.permission}`).join('; ');
@@ -145,7 +149,8 @@ export function describeToolLimit(toolName: string, limits: AgentLimits): string
     const noun = limits.hermeneutix.length === 1 ? 'project' : 'projects';
     const labels = limits.hermeneutix.map((p) => projectLabel(p, false));
     return clamp(labels, (kept, more) =>
-      ` Limited to ${noun} ${kept.join(', ')}${more > 0 ? ` and ${more} more` : ''}; project_id is filled in.`
+      ` Limited to ${noun} ${kept.join(', ')}${more > 0 ? ` and ${more} more` : ''}; ` +
+        (limits.hermeneutix!.length === 1 ? 'project_id is filled in.' : 'pass one as project_id.')
     );
   }
 

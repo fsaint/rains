@@ -161,7 +161,7 @@ describe('Permissions page', () => {
   });
 
   /**
-   * Hermeneutix can be pinned to one project. "All projects" is the default
+   * Hermeneutix can be pinned to one or more projects. "All projects" is the default
    * and means unscoped, so it sends no config at all rather than an empty one.
    */
   describe('adding Hermeneutix', () => {
@@ -185,8 +185,9 @@ describe('Permissions page', () => {
       await waitFor(() => {
         expect(permissions.listHermeneutixProjects).toHaveBeenCalledWith('a1', 'cred-h');
       });
-      const radios = await screen.findAllByRole('radio');
-      expect(radios.map((r) => (r as HTMLInputElement).checked)).toEqual([true, false, false]);
+      await screen.findByLabelText(/Alpha/);
+      const boxes = screen.getAllByRole('checkbox');
+      expect(boxes.map((r) => (r as HTMLInputElement).checked)).toEqual([true, false, false]);
       expect(screen.getByLabelText(/All projects/)).toBeChecked();
       expect(screen.getByLabelText(/Alpha/)).toBeInTheDocument();
       expect(screen.getByLabelText(/Beta/)).toBeInTheDocument();
@@ -211,8 +212,37 @@ describe('Permissions page', () => {
 
       await waitFor(() => {
         expect(permissions.createInstance).toHaveBeenCalledWith(
-          'a1', 'hermeneutix', undefined, 'cred-h', { projectId: 'p2', projectName: 'Beta' }
+          'a1', 'hermeneutix', undefined, 'cred-h', { projects: [{ id: 'p2', name: 'Beta' }] }
         );
+      });
+    });
+
+    it('pins the instance to several chosen projects', async () => {
+      await openProjectStep();
+
+      fireEvent.click(await screen.findByLabelText(/Alpha/));
+      fireEvent.click(screen.getByLabelText(/Beta/));
+      expect(screen.getByLabelText(/All projects/)).not.toBeChecked();
+      fireEvent.click(screen.getByRole('button', { name: /^Add Hermeneutix/ }));
+
+      await waitFor(() => {
+        expect(permissions.createInstance).toHaveBeenCalledWith(
+          'a1', 'hermeneutix', undefined, 'cred-h',
+          { projects: [{ id: 'p1', name: 'Alpha' }, { id: 'p2', name: 'Beta' }] }
+        );
+      });
+    });
+
+    it('"All projects" clears a selection back to no config', async () => {
+      await openProjectStep();
+
+      fireEvent.click(await screen.findByLabelText(/Alpha/));
+      fireEvent.click(screen.getByLabelText(/All projects/));
+      expect(screen.getByLabelText(/Alpha/)).not.toBeChecked();
+      fireEvent.click(screen.getByRole('button', { name: /^Add Hermeneutix/ }));
+
+      await waitFor(() => {
+        expect(permissions.createInstance).toHaveBeenCalledWith('a1', 'hermeneutix', undefined, 'cred-h', undefined);
       });
     });
 
@@ -234,7 +264,7 @@ describe('Permissions page', () => {
 
       expect(await screen.findByText(/Credential not found/)).toBeInTheDocument();
       expect(screen.getByRole('link', { name: /Reconnect on the Credentials page/ })).toHaveAttribute('href', '/credentials');
-      expect(screen.queryAllByRole('radio')).toHaveLength(0);
+      expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
     });
   });
 
@@ -598,25 +628,50 @@ describe('Permissions page', () => {
       expect(screen.getByText('Project: Alpha')).toBeInTheDocument();
     });
 
-    it('lets the owner change the project from the detail', async () => {
+    it('shows every pinned project on the card', async () => {
+      vi.mocked(permissions.getAgentPermissions).mockResolvedValue({
+        ...agentPerms,
+        agents: [{
+          ...agentPerms.agents[0],
+          instances: [gmailInstance, { ...hermeneutixInstance, config: { projects: [{ id: 'p1', name: 'Alpha' }, { id: 'p2', name: 'Beta' }] } }],
+        }],
+      } as any);
+      render(<Permissions />, { wrapper: createWrapper() });
+      await expandAgent();
+
+      expect(screen.getByText('Projects: Alpha, Beta')).toBeInTheDocument();
+    });
+
+    it('lets the owner change the projects from the detail, saving only on Save', async () => {
       render(<Permissions />, { wrapper: createWrapper() });
       await expandAgent();
       fireEvent.click(screen.getByText('me@hermeneutix.test'));
 
-      const select = await screen.findByLabelText(/^Project$/);
-      await waitFor(() => expect(select).toHaveValue('p1'));
+      const group = await screen.findByRole('group', { name: 'Projects' });
+      // The legacy single pin reads as Alpha checked.
+      await waitFor(() => expect(within(group).getByLabelText(/Alpha/)).toBeChecked());
       await waitFor(() => {
         expect(permissions.listHermeneutixProjects).toHaveBeenCalledWith('a1', 'cred-h');
       });
 
-      fireEvent.change(select, { target: { value: 'p2' } });
+      fireEvent.click(await within(group).findByLabelText(/Beta/));
+      expect(permissions.updateInstance).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: /Save projects/ }));
       await waitFor(() => {
         expect(permissions.updateInstance).toHaveBeenCalledWith('i-herm', {
-          config: { projectId: 'p2', projectName: 'Beta' },
+          config: { projects: [{ id: 'p1', name: 'Alpha' }, { id: 'p2', name: 'Beta' }] },
         });
       });
+    });
 
-      fireEvent.change(select, { target: { value: '' } });
+    it('saves "All projects" as a null config', async () => {
+      render(<Permissions />, { wrapper: createWrapper() });
+      await expandAgent();
+      fireEvent.click(screen.getByText('me@hermeneutix.test'));
+
+      const group = await screen.findByRole('group', { name: 'Projects' });
+      fireEvent.click(within(group).getByLabelText(/All projects/));
+      fireEvent.click(screen.getByRole('button', { name: /Save projects/ }));
       await waitFor(() => {
         expect(permissions.updateInstance).toHaveBeenCalledWith('i-herm', { config: null });
       });
@@ -632,7 +687,7 @@ describe('Permissions page', () => {
 
       expect(await screen.findByText(/Credential not found/)).toBeInTheDocument();
       expect(screen.getByRole('link', { name: /Reconnect on the Credentials page/ })).toHaveAttribute('href', '/credentials');
-      expect(screen.queryByLabelText(/^Project$/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('group', { name: 'Projects' })).not.toBeInTheDocument();
     });
 
     it('says the account needs reconnecting without fetching when the credential is expired', async () => {
@@ -645,10 +700,10 @@ describe('Permissions page', () => {
       await expandAgent();
       fireEvent.click(screen.getByText('me@hermeneutix.test'));
 
-      expect(await screen.findByText(/Which project should this agent see/)).toBeInTheDocument();
+      expect(await screen.findByText(/Which projects should this agent see/)).toBeInTheDocument();
       expect(screen.getByRole('link', { name: /Reconnect on the Credentials page/ })).toHaveAttribute('href', '/credentials');
       expect(screen.getByText(/account is expired/i)).toBeInTheDocument();
-      expect(screen.queryByLabelText(/^Project$/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('group', { name: 'Projects' })).not.toBeInTheDocument();
       expect(permissions.listHermeneutixProjects).not.toHaveBeenCalled();
     });
   });

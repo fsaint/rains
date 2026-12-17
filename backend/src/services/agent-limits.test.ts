@@ -29,6 +29,7 @@ vi.mock('./permissions.js', async () => {
   const actual = await vi.importActual<typeof import('./permissions.js')>('./permissions.js');
   return {
     parseInstanceConfig: actual.parseInstanceConfig,
+    hermeneutixPinnedProjects: actual.hermeneutixPinnedProjects,
     getDrivePathConfig: vi.fn(),
   };
 });
@@ -119,6 +120,18 @@ describe('getAgentLimits', () => {
     });
   });
 
+  it('lists every project of a multi-project pin, without duplicates across instances', async () => {
+    const P2 = '22222222-2222-4222-8222-222222222222';
+    tables.set('agent_service_instances', [
+      instance({ id: 'i1', config: JSON.stringify({ projects: [{ id: PROJECT, name: 'LVA' }, { id: P2 }] }) }),
+      instance({ id: 'i2', config: JSON.stringify({ projectId: PROJECT, projectName: 'LVA' }) }),
+    ]);
+
+    expect(await getAgentLimits(AGENT)).toEqual({
+      hermeneutix: [{ projectId: PROJECT, projectName: 'LVA' }, { projectId: P2 }],
+    });
+  });
+
   it('includes Drive when the default is not write', async () => {
     vi.mocked(getDrivePathConfig).mockResolvedValue({ defaultLevel: 'read', rules: [] });
 
@@ -171,6 +184,18 @@ describe('renderAgentLimits', () => {
     expect(renderAgentLimits({ hermeneutix: [{ projectId: PROJECT }] })).toContain(
       `- Hermeneutix: limited to project ${PROJECT}; project_id is filled in for you.`
     );
+  });
+
+  it('renders several Hermeneutix pins and asks for project_id instead of filling it in', () => {
+    const P2 = '22222222-2222-4222-8222-222222222222';
+    expect(
+      renderAgentLimits({ hermeneutix: [{ projectId: PROJECT, projectName: 'LVA' }, { projectId: P2, projectName: 'Ops' }] })
+    ).toContain(`- Hermeneutix: limited to projects "LVA" (${PROJECT}), "Ops" (${P2}); pass one of them as project_id.`);
+    expect(
+      describeToolLimit('hermeneutix_list_meetings', {
+        hermeneutix: [{ projectId: PROJECT, projectName: 'LVA' }, { projectId: P2, projectName: 'Ops' }],
+      })
+    ).toBe(' Limited to projects "LVA", "Ops"; pass one as project_id.');
   });
 
   it('renders Drive with the default level and each folder rule', () => {

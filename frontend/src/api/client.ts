@@ -491,12 +491,13 @@ export interface ServiceInstance {
 }
 
 /**
- * A Hermeneutix instance pinned to one project. Absent config means all projects.
+ * A Hermeneutix instance pinned to one or more projects. Absent config means
+ * all projects. Older instances may still carry the legacy single-pin shape
+ * `{ projectId, projectName }`; the server accepts both, the dashboard writes this one.
  * A type alias, not an interface, so it satisfies the Record<string, unknown> config slot.
  */
 export type HermeneutixInstanceConfig = {
-  projectId: string;
-  projectName?: string;
+  projects: Array<{ id: string; name?: string }>;
 };
 
 export interface HermeneutixProject {

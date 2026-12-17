@@ -168,6 +168,7 @@ import { apiRoutes } from './routes.js';
 const AGENT = 'agent-1';
 const OWNER = 'user-1';
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
+const OTHER_PROJECT_ID = '22222222-2222-4222-8222-222222222222';
 const rows = (r: Record<string, unknown>[]) => ({ rows: r, rowsAffected: r.length, columns: [], lastInsertRowid: 0n });
 
 /**
@@ -256,6 +257,31 @@ describe('POST /api/permissions/:agentId/instances with config', () => {
   it('accepts a hermeneutix config without a projectName', async () => {
     const res = await post({ serviceType: 'hermeneutix', config: { projectId: PROJECT_ID } });
     expect(res.statusCode).toBe(200);
+  });
+
+  it('passes a multi-project hermeneutix config through to createServiceInstance', async () => {
+    const config = { projects: [{ id: PROJECT_ID, name: 'Roadmap' }, { id: OTHER_PROJECT_ID }] };
+    const res = await post({ serviceType: 'hermeneutix', credentialId: 'cred-h', config });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockCreateInstance).toHaveBeenCalledWith(AGENT, 'hermeneutix', undefined, 'cred-h', config);
+  });
+
+  it.each([
+    ['an empty projects list', { projects: [] }],
+    ['projects that is not an array', { projects: PROJECT_ID }],
+    ['a project id that is not a UUID', { projects: [{ id: 'roadmap' }] }],
+    ['a duplicate project', { projects: [{ id: PROJECT_ID }, { id: PROJECT_ID.toUpperCase() }] }],
+    ['a non-string project name', { projects: [{ id: PROJECT_ID, name: 7 }] }],
+    ['an unsupported key on a project', { projects: [{ id: PROJECT_ID, role: 'x' }] }],
+    ['projects mixed with the legacy keys', { projects: [{ id: PROJECT_ID }], projectId: PROJECT_ID }],
+    ['more than 50 projects', { projects: Array.from({ length: 51 }, (_, i) => ({ id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}` })) }],
+  ])('rejects a multi-project hermeneutix config with %s', async (_label, config) => {
+    const res = await post({ serviceType: 'hermeneutix', config });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('VALIDATION_ERROR');
+    expect(mockCreateInstance).not.toHaveBeenCalled();
   });
 
   it.each([

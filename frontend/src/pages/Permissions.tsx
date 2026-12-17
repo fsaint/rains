@@ -629,11 +629,16 @@ export default function Permissions() {
                               ? (instance.credentialEmail || 'No account linked')
                               : 'No sign-in needed'}
                           </div>
-                          {typeof instance.config?.projectName === 'string' && (
-                            <div className="text-xs text-gray-500 truncate mt-0.5">
-                              Project: {instance.config.projectName}
-                            </div>
-                          )}
+                          {(() => {
+                            const pinned = pinnedHermeneutixProjects(instance.config);
+                            if (!pinned || pinned.length === 0) return null;
+                            const names = pinned.map((p) => p.name ?? p.id).join(', ');
+                            return (
+                              <div className="text-xs text-gray-500 truncate mt-0.5" title={names}>
+                                {pinned.length === 1 ? 'Project' : 'Projects'}: {names}
+                              </div>
+                            );
+                          })()}
                         </div>
 
                         {/* Permission Level Badge */}
@@ -740,9 +745,9 @@ function AddServiceModal({
   const [conflict, setConflict] = useState<AddServiceConflict | null>(null);
   // Set while the user is choosing which of several accounts a service should use.
   const [accountPick, setAccountPick] = useState<{ serviceType: string; credentialId: string } | null>(null);
-  // Set while the user is choosing which project Hermeneutix should be pinned to.
-  // `projectId: null` is "All projects" — the instance is created without config.
-  const [projectPick, setProjectPick] = useState<{ credentialId?: string; projectId: string | null } | null>(null);
+  // Set while the user is choosing which projects Hermeneutix should be pinned to.
+  // An empty `projectIds` is "All projects" — the instance is created without config.
+  const [projectPick, setProjectPick] = useState<{ credentialId?: string; projectIds: string[] } | null>(null);
 
   const createInstanceMutation = useMutation({
     mutationFn: ({ serviceType, credentialId, config }: {
@@ -862,7 +867,7 @@ function AddServiceModal({
    */
   const confirmAccount = (serviceType: string, credentialId?: string) => {
     if (serviceType === HERMENEUTIX_SERVICE_TYPE) {
-      setProjectPick({ credentialId, projectId: null });
+      setProjectPick({ credentialId, projectIds: [] });
       return;
     }
     createInstanceMutation.mutate({ serviceType, credentialId });
@@ -898,7 +903,7 @@ function AddServiceModal({
         agentId={agentId}
         agentName={agentName}
         pick={projectPick}
-        onPick={(projectId) => setProjectPick({ ...projectPick, projectId })}
+        onPick={(projectIds) => setProjectPick({ ...projectPick, projectIds })}
         onConfirm={(config) =>
           createInstanceMutation.mutate({
             serviceType: HERMENEUTIX_SERVICE_TYPE,
@@ -1677,11 +1682,95 @@ function loadErrorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : 'Could not load projects';
 }
 
+/**
+ * The projects an instance config pins to, in either stored shape:
+ * `{ projects: [{ id, name? }] }` or the legacy `{ projectId, projectName? }`.
+ * Null means unpinned (all projects).
+ */
+function pinnedHermeneutixProjects(
+  config: Record<string, unknown> | null | undefined
+): Array<{ id: string; name?: string }> | null {
+  if (!config) return null;
+  if (Array.isArray(config.projects)) {
+    return (config.projects as unknown[]).flatMap((p) => {
+      const rec = p as Record<string, unknown> | null;
+      if (typeof rec?.id !== 'string' || rec.id === '') return [];
+      return [{ id: rec.id, name: typeof rec.name === 'string' ? rec.name : undefined }];
+    });
+  }
+  if (typeof config.projectId === 'string' && config.projectId !== '') {
+    return [{ id: config.projectId, name: typeof config.projectName === 'string' ? config.projectName : undefined }];
+  }
+  return null;
+}
+
+/** Build the config to store for a selection; an empty selection is "All projects". */
+function hermeneutixConfigFor(
+  ids: string[],
+  known: Array<{ id: string; name?: string }>
+): HermeneutixInstanceConfig | null {
+  if (ids.length === 0) return null;
+  return {
+    projects: ids.map((id) => {
+      const name = known.find((p) => p.id === id)?.name;
+      return name ? { id, name } : { id };
+    }),
+  };
+}
+
+/**
+ * "All projects" plus one checkbox per project. An empty selection is "All
+ * projects"; checking any project clears it, and checking "All projects"
+ * clears every project.
+ */
+function HermeneutixProjectChecklist({
+  projects, selected, onChange, isLoading, disabled,
+}: {
+  projects: Array<{ id: string; name?: string }>;
+  selected: string[];
+  onChange: (ids: string[]) => void;
+  isLoading: boolean;
+  disabled?: boolean;
+}) {
+  const all = selected.length === 0;
+  const toggle = (id: string) =>
+    onChange(selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
+
+  const row = (key: string, name: string, checked: boolean, onToggle: () => void, hint?: string) => (
+    <label
+      key={key}
+      className={`flex items-center gap-3 p-3 rounded-lg border-2 cursor-pointer transition-all ${
+        checked ? 'border-trust-blue bg-trust-blue/5' : 'border-gray-200 hover:border-gray-300'
+      } ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        disabled={disabled}
+        onChange={onToggle}
+        className="h-4 w-4 rounded text-trust-blue focus:ring-trust-blue"
+      />
+      <div className="flex-1 min-w-0">
+        <div className="font-medium text-sm text-reins-navy truncate">{name}</div>
+        {hint && <div className="text-xs text-gray-400 truncate">{hint}</div>}
+      </div>
+    </label>
+  );
+
+  return (
+    <div className="space-y-2">
+      {row('__all__', 'All projects', all, () => { if (!all) onChange([]); }, 'Every project this account can see')}
+      {isLoading && <div className="text-xs text-gray-500 px-3 py-2">Loading projects…</div>}
+      {projects.map((p) => row(p.id, p.name ?? p.id, selected.includes(p.id), () => toggle(p.id)))}
+    </div>
+  );
+}
+
 interface HermeneutixProjectPickScreenProps {
   agentId: string;
   agentName: string;
-  pick: { credentialId?: string; projectId: string | null };
-  onPick: (projectId: string | null) => void;
+  pick: { credentialId?: string; projectIds: string[] };
+  onPick: (projectIds: string[]) => void;
   onConfirm: (config: HermeneutixInstanceConfig | undefined) => void;
   onBack: () => void;
   pending: boolean;
@@ -1697,33 +1786,7 @@ function HermeneutixProjectPickScreen({
 }: HermeneutixProjectPickScreenProps) {
   const { data: projects, isLoading, error: loadError } = useHermeneutixProjects(agentId, pick.credentialId);
 
-  const chosen = projects?.find((p) => p.id === pick.projectId);
-  const confirm = () =>
-    onConfirm(chosen ? { projectId: chosen.id, projectName: chosen.name } : undefined);
-
-  const option = (id: string | null, name: string, hint?: string) => {
-    const isSelected = pick.projectId === id;
-    return (
-      <label
-        key={id ?? '__all__'}
-        className={`flex items-center gap-3 p-3 rounded-lg border-2 cursor-pointer transition-all ${
-          isSelected ? 'border-trust-blue bg-trust-blue/5' : 'border-gray-200 hover:border-gray-300'
-        }`}
-      >
-        <input
-          type="radio"
-          name="add-service-project"
-          checked={isSelected}
-          onChange={() => onPick(id)}
-          className="h-4 w-4 text-trust-blue focus:ring-trust-blue"
-        />
-        <div className="flex-1 min-w-0">
-          <div className="font-medium text-sm text-reins-navy truncate">{name}</div>
-          {hint && <div className="text-xs text-gray-400 truncate">{hint}</div>}
-        </div>
-      </label>
-    );
-  };
+  const confirm = () => onConfirm(hermeneutixConfigFor(pick.projectIds, projects ?? []) ?? undefined);
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
@@ -1735,7 +1798,7 @@ function HermeneutixProjectPickScreen({
           <div>
             <h2 className="text-lg font-semibold text-reins-navy">Which project should Hermeneutix use?</h2>
             <p className="text-sm text-gray-600 mt-1">
-              {agentName} will only see meetings from the project you pick. You can change it later in the service details.
+              {agentName} will only see meetings from the projects you pick. You can change them later in the service details.
             </p>
           </div>
         </div>
@@ -1745,10 +1808,13 @@ function HermeneutixProjectPickScreen({
             <HermeneutixProjectsUnavailable message={loadErrorMessage(loadError)} />
           </div>
         ) : (
-          <div className="space-y-2 mb-4 max-h-80 overflow-y-auto">
-            {option(null, 'All projects', 'Every project this account can see')}
-            {isLoading && <div className="text-xs text-gray-500 px-3 py-2">Loading projects…</div>}
-            {projects?.map((p) => option(p.id, p.name))}
+          <div className="mb-4 max-h-80 overflow-y-auto">
+            <HermeneutixProjectChecklist
+              projects={projects ?? []}
+              selected={pick.projectIds}
+              onChange={onPick}
+              isLoading={isLoading}
+            />
           </div>
         )}
 
@@ -1774,8 +1840,10 @@ function HermeneutixProjectPickScreen({
 }
 
 /**
- * Change which project an existing Hermeneutix instance is pinned to.
- * Saves on change; "All projects" clears the config rather than storing an empty one.
+ * Change which projects an existing Hermeneutix instance is pinned to.
+ * Edits are a draft until saved: saving on every click would widen the agent
+ * to all projects the moment the last box is unchecked. "All projects"
+ * clears the config rather than storing an empty one.
  */
 function HermeneutixProjectEditor({ instance }: {
   instance: {
@@ -1794,26 +1862,32 @@ function HermeneutixProjectEditor({ instance }: {
     instance.agentId, instance.credentialId, { enabled: !accountBroken }
   );
 
+  const pinned = pinnedHermeneutixProjects(instance.config) ?? [];
+  const savedIds = pinned.map((p) => p.id);
+  const [draft, setDraft] = useState<string[] | null>(null);
+  const selected = draft ?? savedIds;
+  const dirty =
+    draft !== null &&
+    (draft.length !== savedIds.length || draft.some((id) => !savedIds.includes(id)));
+
   const updateMutation = useMutation({
     mutationFn: (config: HermeneutixInstanceConfig | null) =>
       permissions.updateInstance(instance.id, { config }),
     onSuccess: () => {
+      setDraft(null);
       queryClient.invalidateQueries({ queryKey: ['permissions', 'instance', instance.id] });
       queryClient.invalidateQueries({ queryKey: ['permissions', 'agents'] });
     },
   });
 
-  const current = typeof instance.config?.projectId === 'string' ? instance.config.projectId : '';
-  const selectId = `hermeneutix-project-${instance.id}`;
+  // Pinned projects stay listed (by their saved name) even if the account no
+  // longer returns them or the list is still loading, so they can be unchecked.
+  const listed: Array<{ id: string; name?: string }> = [
+    ...(projects ?? []),
+    ...pinned.filter((p) => !projects?.some((x) => x.id === p.id)),
+  ];
 
-  const onChange = (projectId: string) => {
-    if (!projectId) {
-      updateMutation.mutate(null);
-      return;
-    }
-    const project = projects?.find((p) => p.id === projectId);
-    if (project) updateMutation.mutate({ projectId: project.id, projectName: project.name });
-  };
+  const save = () => updateMutation.mutate(hermeneutixConfigFor(selected, listed));
 
   const unavailable = accountBroken
     ? `This account is ${instance.credentialStatus}, so its projects cannot be listed.`
@@ -1826,13 +1900,9 @@ function HermeneutixProjectEditor({ instance }: {
       <div className="flex items-center gap-3 mb-3">
         <Search className="w-5 h-5 text-gray-400" />
         <div>
-          {unavailable ? (
-            <div className="font-medium text-reins-navy">Project</div>
-          ) : (
-            <label htmlFor={selectId} className="font-medium text-reins-navy">Project</label>
-          )}
+          <div className="font-medium text-reins-navy">Projects</div>
           <div className="text-sm text-gray-500">
-            Which project should this agent see? Limit it to one, or let it see every project this account can.
+            Which projects should this agent see? Pick one or more, or let it see every project this account can.
           </div>
         </div>
       </div>
@@ -1841,26 +1911,34 @@ function HermeneutixProjectEditor({ instance }: {
         <HermeneutixProjectsUnavailable message={unavailable} />
       ) : (
         <>
-          <select
-            id={selectId}
-            value={current}
-            onChange={(e) => onChange(e.target.value)}
-            disabled={isLoading || updateMutation.isPending}
-            className="w-full text-sm px-3 py-2 rounded-lg border border-gray-200 bg-white text-reins-navy focus:border-trust-blue focus:ring-trust-blue disabled:opacity-50"
-          >
-            <option value="">All projects</option>
-            {/* Keep the pinned project selectable while the list is still loading. */}
-            {!projects && current && (
-              <option value={current}>
-                {typeof instance.config?.projectName === 'string' ? instance.config.projectName : current}
-              </option>
-            )}
-            {projects?.map((p) => (
-              <option key={p.id} value={p.id}>{p.name}</option>
-            ))}
-          </select>
+          <div role="group" aria-label="Projects" className="max-h-80 overflow-y-auto">
+            <HermeneutixProjectChecklist
+              projects={listed}
+              selected={selected}
+              onChange={setDraft}
+              isLoading={isLoading}
+              disabled={updateMutation.isPending}
+            />
+          </div>
 
-          {isLoading && <p className="text-xs text-gray-500 mt-2">Loading projects…</p>}
+          {dirty && (
+            <div className="flex gap-2 mt-3">
+              <button
+                onClick={save}
+                disabled={updateMutation.isPending}
+                className="bg-trust-blue text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-trust-blue/90 disabled:opacity-50"
+              >
+                {updateMutation.isPending ? 'Saving…' : 'Save projects'}
+              </button>
+              <button
+                onClick={() => setDraft(null)}
+                disabled={updateMutation.isPending}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-gray-500 hover:text-gray-700"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
           {updateMutation.isError && (
             <p className="text-sm text-red-600 mt-2">{(updateMutation.error as Error).message}</p>
           )}

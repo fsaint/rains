@@ -10,18 +10,18 @@ Requires a Hermeneutix API token. Generate one from your account settings at `ht
 
 ## Project scoping
 
-When Hermeneutix is added to an agent, the instance can be pinned to **one project** (Permissions → Add service → Hermeneutix → pick a project; **All projects** leaves it unscoped, and the choice can be changed later in the service details). The pin is stored on the service instance as `config: { projectId, projectName }` and reaches the handlers as `context.instanceConfig`.
+When Hermeneutix is added to an agent, the instance can be pinned to **one or more projects** (Permissions → Add service → Hermeneutix → tick the projects; **All projects** leaves it unscoped, and the choice can be changed later in the service details). The pin is stored on the service instance as `config: { projects: [{ id, name }] }` and reaches the handlers as `context.instanceConfig`. Instances saved before multi-project pins carry the legacy `{ projectId, projectName }`, which every reader still accepts as a one-project pin; it is rewritten to the new shape the next time the owner saves. A `projects` list with no usable entry pins to nothing, so it fails closed.
 
-Hermeneutix itself authorizes at the *institution* level, so without a pin an agent can read every project in the institution. With a pin the server enforces, on every call, that the data returned belongs to that project:
+Hermeneutix itself authorizes at the *institution* level, so without a pin an agent can read every project in the institution. With a pin the server enforces, on every call, that the data returned belongs to one of the pinned projects:
 
 | Tool | How the pin is enforced |
 |------|-------------------------|
-| `hermeneutix_list_projects` | Returns only the pinned project. Errors if the token can no longer reach it. |
-| `hermeneutix_list_meetings`, `hermeneutix_list_speakers`, `hermeneutix_search_instances`, `hermeneutix_list_sessions` (by project) | `project_id` may be omitted and is filled in. Any other `project_id` is refused. |
-| `hermeneutix_list_meeting_instances` | The response's `meeting.project.id` must match, or the payload is withheld. |
-| `hermeneutix_get_meeting_instance` | The response's `meeting.project.id` must match; checked before the sibling look-ups. |
-| `hermeneutix_list_sessions` (by instance) | The response's `meeting.project.id` must match. |
-| `hermeneutix_get_conversation_preview` | The pinned project must appear in the response's `projects[]`. |
+| `hermeneutix_list_projects` | Returns only the pinned projects the token can still reach. Errors if it can reach none of them. |
+| `hermeneutix_list_meetings`, `hermeneutix_list_speakers`, `hermeneutix_search_instances`, `hermeneutix_list_sessions` (by project) | Any pinned `project_id` is accepted; any other is refused. With one pin, `project_id` may be omitted and is filled in; with several it is required, and the refusal lists the choices. |
+| `hermeneutix_list_meeting_instances` | The response's `meeting.project.id` must be a pinned project, or the payload is withheld. |
+| `hermeneutix_get_meeting_instance` | The response's `meeting.project.id` must be a pinned project; checked before the sibling look-ups. |
+| `hermeneutix_list_sessions` (by instance) | The response's `meeting.project.id` must be a pinned project. |
+| `hermeneutix_get_conversation_preview` | A pinned project must appear in the response's `projects[]`. |
 | `hermeneutix_search_profiles` | Not scoped: profiles are people, not project data. |
 
 Checks **fail closed**: if the Hermeneutix API response does not report a project (an older deployment), the call is refused rather than passed through. Unpinned instances behave exactly as before.

@@ -24,9 +24,13 @@ vi.mock('../mcp/agent-endpoint.js', () => ({
   runAgentReadTool: vi.fn(),
 }));
 
-vi.mock('./permissions.js', () => ({
-  getInstanceConfig: vi.fn(),
-}));
+vi.mock('./permissions.js', async () => {
+  const actual = await vi.importActual<typeof import('./permissions.js')>('./permissions.js');
+  return {
+    getInstanceConfig: vi.fn(),
+    hermeneutixPinnedProjects: actual.hermeneutixPinnedProjects,
+  };
+});
 
 import { client } from '../db/index.js';
 import { resolveToolPolicy, runAgentReadTool } from '../mcp/agent-endpoint.js';
@@ -133,8 +137,24 @@ describe('checkWatcherAccess', () => {
     expect(await checkWatcherAccess('a1', { kind: 'hx_project', value: 'proj-pinned' })).toEqual({ ok: true });
   });
 
+  it('accepts an hx_project watcher for any project in a multi-project pin, and refuses others', async () => {
+    vi.mocked(resolveToolPolicy).mockResolvedValue(
+      policy({ serviceInstances: [hxInst], policyInstance: hxInst }) as never
+    );
+    vi.mocked(getInstanceConfig).mockResolvedValue({
+      config: { projects: [{ id: 'proj-a', name: 'A' }, { id: 'proj-b' }] },
+    } as never);
+
+    expect(await checkWatcherAccess('a1', { kind: 'hx_project', value: 'proj-a' })).toEqual({ ok: true });
+    expect(await checkWatcherAccess('a1', { kind: 'hx_project', value: 'proj-b' })).toEqual({ ok: true });
+    const res = await checkWatcherAccess('a1', { kind: 'hx_project', value: 'proj-c' });
+    expect(res.ok).toBe(false);
+    expect(!res.ok && res.message).toContain('proj-c');
+  });
+
   it.each([
     ['no config', null],
+    ['an empty projects list', { projects: [] }],
     ['no projectId', {}],
     ['empty projectId', { projectId: '' }],
     ['numeric projectId', { projectId: 42 }],

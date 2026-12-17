@@ -9,25 +9,52 @@ import type { ServerContext, ToolResult } from '../common/types.js';
 
 const API_BASE = 'https://hermeneutix.btv.pw/api';
 
+export type PinnedProject = { id: string; name?: string };
+
 /**
- * The single project this agent's Hermeneutix instance is limited to, if any.
- * Set by the backend as `instanceConfig: { projectId, projectName }`; absent
- * means the agent may reach every project the token can.
+ * The projects this agent's Hermeneutix instance is limited to, if any.
+ * Set by the backend as `instanceConfig: { projects: [{ id, name }] }`, or the
+ * legacy single pin `{ projectId, projectName }`. Null means the agent may
+ * reach every project the token can. Malformed entries are dropped; a config
+ * whose entries are all malformed is treated as unpinned only when it carried
+ * no `projects` key at all — a `projects` list with nothing usable pins to
+ * nothing, so it fails closed.
  */
-export function pinnedProject(context: ServerContext): { id: string; name?: string } | null {
-  const projectId = context.instanceConfig?.projectId;
+export function pinnedProjects(context: ServerContext): PinnedProject[] | null {
+  const config = context.instanceConfig;
+  if (!config) return null;
+  if (Array.isArray(config.projects)) {
+    const seen = new Set<string>();
+    const out: PinnedProject[] = [];
+    for (const p of config.projects as unknown[]) {
+      const rec = p as Record<string, unknown> | null;
+      const id = rec?.id;
+      if (typeof id !== 'string' || id === '' || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, name: typeof rec?.name === 'string' ? (rec.name as string) : undefined });
+    }
+    return out;
+  }
+  const projectId = config.projectId;
   if (typeof projectId !== 'string' || projectId === '') return null;
-  const projectName = context.instanceConfig?.projectName;
-  return { id: projectId, name: typeof projectName === 'string' ? projectName : undefined };
+  const projectName = config.projectName;
+  return [{ id: projectId, name: typeof projectName === 'string' ? projectName : undefined }];
+}
+
+/** Human label for the pinned set, e.g. `project "A" (id)` or `projects "A" (id1), "B" (id2)`. */
+function describePinned(pinned: PinnedProject[]): string {
+  if (pinned.length === 0) return 'no Hermeneutix project';
+  const noun = pinned.length === 1 ? 'project' : 'projects';
+  return `Hermeneutix ${noun} ${pinned.map((p) => `"${p.name ?? p.id}" (${p.id})`).join(', ')}`;
 }
 
 /**
- * The refusal returned when a pinned agent reaches for something outside its project.
+ * The refusal returned when a pinned agent reaches for something outside its projects.
  */
-export function outOfScope(pinned: { id: string; name?: string }, what: string): ToolResult {
+export function outOfScope(pinned: PinnedProject[], what: string): ToolResult {
   return {
     success: false,
-    error: `This agent is limited to Hermeneutix project "${pinned.name ?? pinned.id}" (${pinned.id}); ${what}`,
+    error: `This agent is limited to ${describePinned(pinned)}; ${what}`,
   };
 }
 
@@ -97,20 +124,26 @@ async function apiFailure(response: Response, fallback: string): Promise<ToolRes
 }
 
 /**
- * Resolve the project a project-scoped tool should act on. Pinned agents get
- * the pinned id filled in and are refused any other; unpinned agents must say.
+ * Resolve the project a project-scoped tool should act on. A pinned agent may
+ * name any of its pinned projects and is refused any other; with exactly one
+ * pin the id is filled in. Unpinned agents, and agents with several pins,
+ * must say which.
  */
 function resolveProjectId(
   args: Record<string, unknown>,
   context: ServerContext
 ): { projectId: string } | { error: ToolResult } {
   const requested = args.project_id as string | undefined;
-  const pinned = pinnedProject(context);
+  const pinned = pinnedProjects(context);
   if (pinned) {
-    if (requested && requested !== pinned.id) {
-      return { error: outOfScope(pinned, `project ${requested} is outside it`) };
+    if (requested) {
+      if (!pinned.some((p) => p.id === requested)) {
+        return { error: outOfScope(pinned, `project ${requested} is outside it`) };
+      }
+      return { projectId: requested };
     }
-    return { projectId: pinned.id };
+    if (pinned.length === 1) return { projectId: pinned[0].id };
+    return { error: outOfScope(pinned, 'project_id is required: pass one of these') };
   }
   if (!requested) return { error: { success: false, error: 'project_id is required' } };
   return { projectId: requested };
@@ -118,14 +151,14 @@ function resolveProjectId(
 
 /**
  * Fail-closed check of a response's `meeting.project.id` against the pinned
- * project. `null` means the payload may be returned.
+ * projects. `null` means the payload may be returned.
  */
 function checkMeetingProject(
   context: ServerContext,
   data: Record<string, unknown>,
   what: string
 ): ToolResult | null {
-  const pinned = pinnedProject(context);
+  const pinned = pinnedProjects(context);
   if (!pinned) return null;
   const meeting = data.meeting as Record<string, unknown> | undefined;
   const project = meeting?.project as Record<string, unknown> | undefined;
@@ -133,7 +166,7 @@ function checkMeetingProject(
   if (typeof projectId !== 'string' || projectId === '') {
     return outOfScope(pinned, `the API did not report which project ${what} belongs to`);
   }
-  if (projectId !== pinned.id) return outOfScope(pinned, `${what} belongs to another project`);
+  if (!pinned.some((p) => p.id === projectId)) return outOfScope(pinned, `${what} belongs to another project`);
   return null;
 }
 
@@ -145,14 +178,15 @@ function checkConversationProjects(
   data: Record<string, unknown>,
   conversationId: string
 ): ToolResult | null {
-  const pinned = pinnedProject(context);
+  const pinned = pinnedProjects(context);
   if (!pinned) return null;
+  const allowed = new Set(pinned.map((p) => p.id));
   const projects = data.projects;
   const what = `conversation ${conversationId}`;
   if (!Array.isArray(projects) || projects.length === 0) {
     return outOfScope(pinned, `the API did not report which project ${what} belongs to`);
   }
-  const member = projects.some((p) => (p as Record<string, unknown> | null)?.id === pinned.id);
+  const member = projects.some((p) => allowed.has((p as Record<string, unknown> | null)?.id as string));
   if (!member) return outOfScope(pinned, `${what} belongs to another project`);
   return null;
 }
@@ -170,16 +204,18 @@ export async function handleListProjects(
   }
   const data = await response.json() as unknown[];
 
-  const pinned = pinnedProject(context);
+  const pinned = pinnedProjects(context);
   if (pinned) {
-    const own = data.find((p) => (p as Record<string, unknown> | null)?.id === pinned.id);
-    if (!own) {
+    const allowed = new Set(pinned.map((p) => p.id));
+    const own = data.filter((p) => allowed.has((p as Record<string, unknown> | null)?.id as string));
+    if (own.length === 0) {
+      const noun = pinned.length === 1 ? 'project' : 'projects';
       return {
         success: false,
-        error: `Pinned project "${pinned.name ?? pinned.id}" (${pinned.id}) is no longer accessible to this Hermeneutix token`,
+        error: `Pinned ${noun} ${pinned.map((p) => `"${p.name ?? p.id}" (${p.id})`).join(', ')} ${pinned.length === 1 ? 'is' : 'are'} no longer accessible to this Hermeneutix token`,
       };
     }
-    return { success: true, data: { projects: [own] } };
+    return { success: true, data: { projects: own } };
   }
 
   return { success: true, data: { projects: data } };

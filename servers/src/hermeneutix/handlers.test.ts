@@ -19,7 +19,7 @@ import {
   handleListInstanceSessions,
   handleGetConversationPreview,
   handleSearchProfiles,
-  pinnedProject,
+  pinnedProjects,
   outOfScope,
 } from './handlers.js';
 import {
@@ -168,32 +168,64 @@ describe('handleListMeetings', () => {
   });
 });
 
-describe('pinnedProject', () => {
-  it('returns null when instanceConfig is absent or has no projectId', () => {
-    expect(pinnedProject(context)).toBeNull();
-    expect(pinnedProject({ ...context, instanceConfig: {} })).toBeNull();
-    expect(pinnedProject({ ...context, instanceConfig: { projectId: '' } })).toBeNull();
-    expect(pinnedProject({ ...context, instanceConfig: { projectId: 42 } })).toBeNull();
+describe('pinnedProjects', () => {
+  it('returns null when instanceConfig is absent or has no pin', () => {
+    expect(pinnedProjects(context)).toBeNull();
+    expect(pinnedProjects({ ...context, instanceConfig: {} })).toBeNull();
+    expect(pinnedProjects({ ...context, instanceConfig: { projectId: '' } })).toBeNull();
+    expect(pinnedProjects({ ...context, instanceConfig: { projectId: 42 } })).toBeNull();
   });
 
-  it('returns id and name when pinned', () => {
-    expect(pinnedProject(pinnedContext)).toEqual({ id: PINNED_ID, name: 'Acme Weekly' });
-    expect(pinnedProject({ ...context, instanceConfig: { projectId: PINNED_ID } })).toEqual({
-      id: PINNED_ID,
-      name: undefined,
-    });
+  it('reads the legacy single pin as a one-item list', () => {
+    expect(pinnedProjects(pinnedContext)).toEqual([{ id: PINNED_ID, name: 'Acme Weekly' }]);
+    expect(pinnedProjects({ ...context, instanceConfig: { projectId: PINNED_ID } })).toEqual([
+      { id: PINNED_ID, name: undefined },
+    ]);
+  });
+
+  it('reads a projects list, dropping malformed and duplicate entries', () => {
+    expect(
+      pinnedProjects({
+        ...context,
+        instanceConfig: {
+          projects: [
+            { id: PINNED_ID, name: 'Acme Weekly' },
+            { id: OTHER_ID },
+            { id: PINNED_ID, name: 'dup' },
+            { id: 42 },
+            null,
+            'x',
+          ],
+        },
+      })
+    ).toEqual([
+      { id: PINNED_ID, name: 'Acme Weekly' },
+      { id: OTHER_ID, name: undefined },
+    ]);
+  });
+
+  it('a projects list with nothing usable pins to nothing (fails closed)', () => {
+    expect(pinnedProjects({ ...context, instanceConfig: { projects: [] } })).toEqual([]);
+    expect(pinnedProjects({ ...context, instanceConfig: { projects: [{ id: '' }] } })).toEqual([]);
   });
 });
 
 describe('outOfScope', () => {
   it('names the project by name and id, falling back to id alone', () => {
-    expect(outOfScope({ id: PINNED_ID, name: 'Acme Weekly' }, 'meeting m1 belongs to another project')).toEqual({
+    expect(outOfScope([{ id: PINNED_ID, name: 'Acme Weekly' }], 'meeting m1 belongs to another project')).toEqual({
       success: false,
       error: `This agent is limited to Hermeneutix project "Acme Weekly" (${PINNED_ID}); meeting m1 belongs to another project`,
     });
-    expect(outOfScope({ id: PINNED_ID }, 'x')).toEqual({
+    expect(outOfScope([{ id: PINNED_ID }], 'x')).toEqual({
       success: false,
       error: `This agent is limited to Hermeneutix project "${PINNED_ID}" (${PINNED_ID}); x`,
+    });
+  });
+
+  it('lists every project when several are pinned', () => {
+    expect(outOfScope([{ id: PINNED_ID, name: 'Acme Weekly' }, { id: OTHER_ID, name: 'Other' }], 'x')).toEqual({
+      success: false,
+      error: `This agent is limited to Hermeneutix projects "Acme Weekly" (${PINNED_ID}), "Other" (${OTHER_ID}); x`,
     });
   });
 });
@@ -576,7 +608,7 @@ describe('tool.handler wiring refuses through outOfScope', () => {
 
     const result = await listMeetingInstancesTool.handler({ meeting_id: 'm1' }, pinnedContext);
 
-    expect(result).toEqual(outOfScope({ id: PINNED_ID, name: 'Acme Weekly' }, 'meeting m1 belongs to another project'));
+    expect(result).toEqual(outOfScope([{ id: PINNED_ID, name: 'Acme Weekly' }], 'meeting m1 belongs to another project'));
     expect(JSON.stringify(result)).not.toContain(SECRET);
   });
 
@@ -587,8 +619,110 @@ describe('tool.handler wiring refuses through outOfScope', () => {
 
     const result = await getMeetingInstanceTool.handler({ instance_id: 'i1' }, pinnedContext);
 
-    expect(result).toEqual(outOfScope({ id: PINNED_ID, name: 'Acme Weekly' }, 'instance i1 belongs to another project'));
+    expect(result).toEqual(outOfScope([{ id: PINNED_ID, name: 'Acme Weekly' }], 'instance i1 belongs to another project'));
     expect(JSON.stringify(result)).not.toContain(SECRET);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('pinned to several projects', () => {
+  const THIRD_ID = '33333333-3333-4333-8333-333333333333';
+  const multi: ServerContext = {
+    ...context,
+    instanceConfig: {
+      projects: [
+        { id: PINNED_ID, name: 'Acme Weekly' },
+        { id: OTHER_ID, name: 'Other' },
+      ],
+    },
+  };
+  const projectTools: Array<[string, (a: Record<string, unknown>, c: ServerContext) => Promise<{ success: boolean; error?: string }>, string]> = [
+    ['list_meetings', handleListMeetings, 'meetings/'],
+    ['list_speakers', handleListSpeakers, 'speakers/'],
+    ['search_instances', handleSearchInstances, 'instances/search/'],
+    ['list_sessions', handleListProjectSessions, ''],
+  ];
+
+  for (const [name, call, suffix] of projectTools) {
+    it(`${name}: accepts each pinned project`, async () => {
+      for (const id of [PINNED_ID, OTHER_ID]) {
+        fetchMock.mockResolvedValueOnce(response({ results: [], count: 0 }));
+        const result = await call({ project_id: id, query: 'q' }, multi);
+        expect(result.success).toBe(true);
+        const url = String(fetchMock.mock.calls.at(-1)?.[0]);
+        expect(url).toContain(id);
+        if (suffix) expect(url).toContain(suffix);
+      }
+    });
+
+    it(`${name}: refuses a project outside the set`, async () => {
+      const result = await call({ project_id: THIRD_ID, query: 'q' }, multi);
+      expect(result.success).toBe(false);
+      expect(result.error).toContain(`project ${THIRD_ID} is outside it`);
+      expect(result.error).toContain('"Acme Weekly"');
+      expect(result.error).toContain('"Other"');
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it(`${name}: requires project_id and names the choices`, async () => {
+      const result = await call({ query: 'q' }, multi);
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('project_id is required');
+      expect(result.error).toContain(PINNED_ID);
+      expect(result.error).toContain(OTHER_ID);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  }
+
+  it('list_sessions dispatcher without an id explains which projects to choose from', async () => {
+    const result = await listProjectSessionsTool.handler({}, multi);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('project_id is required');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('list_projects returns only the pinned projects still accessible', async () => {
+    fetchMock.mockResolvedValueOnce(
+      response([{ id: THIRD_ID, name: 'Third' }, { id: OTHER_ID, name: 'Other' }])
+    );
+    const result = await handleListProjects({}, multi);
+    expect(result).toEqual({ success: true, data: { projects: [{ id: OTHER_ID, name: 'Other' }] } });
+  });
+
+  it('list_projects errors when none of the pins are accessible', async () => {
+    fetchMock.mockResolvedValueOnce(response([{ id: THIRD_ID, name: 'Third' }]));
+    const result = await handleListProjects({}, multi);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('are no longer accessible');
+  });
+
+  it('meeting responses from any pinned project pass; others are refused', async () => {
+    const ok = { meeting: { id: 'm1', project: { id: OTHER_ID } }, instances: [] };
+    fetchMock.mockResolvedValueOnce(response(ok));
+    expect(await handleListMeetingInstances({ meeting_id: 'm1' }, multi)).toEqual({ success: true, data: ok });
+
+    fetchMock.mockResolvedValueOnce(response({ meeting: { id: 'm2', project: { id: THIRD_ID } }, instances: [] }));
+    const refused = await handleListMeetingInstances({ meeting_id: 'm2' }, multi);
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('meeting m2 belongs to another project');
+  });
+
+  it('conversation previews from any pinned project pass; others are refused', async () => {
+    const ok = { id: 'c1', projects: [{ id: THIRD_ID }, { id: OTHER_ID }] };
+    fetchMock.mockResolvedValueOnce(response(ok));
+    const passed = await handleGetConversationPreview({ conversation_id: 'c1' }, multi);
+    expect(passed.success).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(response({ id: 'c2', projects: [{ id: THIRD_ID }] }));
+    const refused = await handleGetConversationPreview({ conversation_id: 'c2' }, multi);
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('belongs to another project');
+  });
+
+  it('an empty projects list fails closed', async () => {
+    const none: ServerContext = { ...context, instanceConfig: { projects: [] } };
+    const result = await handleListMeetings({ project_id: PINNED_ID }, none);
+    expect(result.success).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

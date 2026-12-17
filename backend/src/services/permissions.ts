@@ -1172,6 +1172,36 @@ export function parseInstanceConfig(raw: string | null | undefined): Record<stri
   }
 }
 
+/**
+ * The Hermeneutix projects an instance config pins to, in either shape:
+ * `{ projects: [{ id, name? }] }` or the legacy single `{ projectId, projectName? }`.
+ * Null means unpinned (every project the token can see). A `projects` list
+ * with nothing usable returns [] — pinned to nothing — so it fails closed,
+ * matching the handler-side reading in servers/src/hermeneutix/handlers.ts.
+ */
+export function hermeneutixPinnedProjects(
+  config: Record<string, unknown> | null | undefined
+): Array<{ id: string; name?: string }> | null {
+  if (!config) return null;
+  if (Array.isArray(config.projects)) {
+    const seen = new Set<string>();
+    const out: Array<{ id: string; name?: string }> = [];
+    for (const p of config.projects as unknown[]) {
+      const rec = p as Record<string, unknown> | null;
+      const id = rec?.id;
+      if (typeof id !== 'string' || id === '' || seen.has(id)) continue;
+      seen.add(id);
+      const name = rec?.name;
+      out.push(typeof name === 'string' && name !== '' ? { id, name } : { id });
+    }
+    return out;
+  }
+  const projectId = config.projectId;
+  if (typeof projectId !== 'string' || projectId === '') return null;
+  const projectName = config.projectName;
+  return [typeof projectName === 'string' && projectName !== '' ? { id: projectId, name: projectName } : { id: projectId }];
+}
+
 export interface ServiceInstance {
   id: string;
   agentId: string;
