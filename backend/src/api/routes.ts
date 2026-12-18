@@ -3543,6 +3543,11 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
 
+      // Streamable HTTP acknowledges notifications without a JSON-RPC response.
+      if (body.id === undefined && typeof body.method === 'string' && body.method.startsWith('notifications/')) {
+        return reply.code(202).send();
+      }
+
       // For tools/call, use SSE (text/event-stream) so periodic keep-alive
       // comments prevent Cloudflare's 100s proxy timeout from killing the
       // connection while the user resolves an approval (up to 5 minutes).
@@ -3697,6 +3702,11 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         id: null,
         error: { code: -32029, message: 'Rate limit exceeded' },
       });
+    }
+
+    // Streamable HTTP acknowledges notifications without a JSON-RPC response.
+    if (body.id === undefined && typeof body.method === 'string' && body.method.startsWith('notifications/')) {
+      return reply.code(202).send();
     }
 
     // Plain JSON throughout: nothing here waits on an approval, so the SSE

@@ -135,6 +135,42 @@ const post = (headers: Record<string, string> = {}, method = 'tools/list') =>
     payload: { jsonrpc: '2.0', id: 1, method },
   });
 
+describe('MCP notifications on a protected agent', () => {
+  const headers = { authorization: 'Bearer mcp_good' };
+  const payload = { jsonrpc: '2.0', method: 'notifications/initialized' };
+  const url = `/mcp/${AGENT}`;
+
+  beforeEach(() => {
+    agentAllows(false);
+    mockVerifyToken.mockResolvedValue({ tokenId: 't1', agentId: AGENT, userId: 'u1' });
+  });
+
+  it('acknowledges initialization without sending a JSON-RPC response', async () => {
+    const res = await app.inject({ method: 'POST', url, headers, payload });
+
+    expect(res.statusCode).toBe(202);
+    expect(res.payload).toBe('');
+    expect(mockHandleMCP).not.toHaveBeenCalled();
+  });
+
+  it('requires authentication for notifications', async () => {
+    const res = await app.inject({ method: 'POST', url, payload });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('still dispatches a message with id zero', async () => {
+    const request = { ...payload, id: 0 };
+    const res = await app.inject({ method: 'POST', url, headers, payload: request });
+    expect(res.statusCode).toBe(200);
+    expect(mockHandleMCP).toHaveBeenCalledWith(AGENT, request);
+  });
+
+  it('declines the authenticated SSE stream after initialization', async () => {
+    const res = await app.inject({ method: 'GET', url, headers: { ...headers, accept: 'text/event-stream' } });
+    expect(res.statusCode).toBe(405);
+  });
+});
+
 describe('unauthenticated access while the owner still allows it', () => {
   it('serves a request with no Authorization header, exactly as before', async () => {
     const res = await post();

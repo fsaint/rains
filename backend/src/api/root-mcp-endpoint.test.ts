@@ -196,6 +196,31 @@ describe('POST /mcp — authentication', () => {
   });
 });
 
+describe('POST /mcp — notifications', () => {
+  const headers = { authorization: 'Bearer mcp_root' };
+  const payload = { jsonrpc: '2.0', method: 'notifications/initialized' };
+
+  it('acknowledges initialization without sending a JSON-RPC response', async () => {
+    mockVerify.mockResolvedValue(rootPrincipal);
+    const res = await app.inject({ method: 'POST', url: '/mcp', headers, payload });
+
+    expect(res.statusCode).toBe(202);
+    expect(res.payload).toBe('');
+  });
+
+  it('refuses a notification with an invalid token', async () => {
+    const res = await app.inject({ method: 'POST', url: '/mcp', headers, payload });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('still responds to a message with an id', async () => {
+    mockVerify.mockResolvedValue(rootPrincipal);
+    const res = await rpc(payload.method, 'mcp_root');
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ jsonrpc: '2.0', id: 1, result: {} });
+  });
+});
+
 describe('POST /mcp — listing', () => {
   beforeEach(() => mockVerify.mockResolvedValue(rootPrincipal));
 
@@ -223,6 +248,14 @@ describe('POST /mcp — listing', () => {
 });
 
 describe('GET and DELETE /mcp', () => {
+  it('declines an authenticated SSE stream', async () => {
+    mockVerify.mockResolvedValue(rootPrincipal);
+    const res = await app.inject({
+      method: 'GET', url: '/mcp', headers: { authorization: 'Bearer mcp_root', accept: 'text/event-stream' },
+    });
+    expect(res.statusCode).toBe(405);
+  });
+
   it('tells a browser to use POST, once authenticated', async () => {
     mockVerify.mockResolvedValue(rootPrincipal);
 
